@@ -48,12 +48,12 @@ All Rust (rewritten from Python + C#/WinUI 3 in 2.0.0, Nov 2026). A Cargo worksp
 - Release steps: `git add -A`, commit, `git push`, `git tag vX.Y.Z`, `git push origin vX.Y.Z`.
 
 ## Current state (Nov 2026)
-- Released: 2.0.1. 1.13.2 was the last Python/C# version.
+- Released: 2.1.0. 1.13.2 was the last Python/C# version.
 - 2.0.0 (Rust rewrite): CI builds and tests it on Windows, and Rihards tested the installer from PR #1 on his
   PC (12 Nov 2026): tray icon and menu, notifications, adapter detection, qBittorrent setup, speed test,
   traffic check, Start with Windows, in-app update from 1.13.2, uninstall - all good. Released 12 Nov 2026.
-- Not released yet (Dec 2026): the redesigned window and the engine fixes that came with it. Tested on Linux with
-  made-up data and type-checked for Windows; Rihards still has to try it on his PC.
+- 2.1.0 (Dec 2026): redesigned window and engine fixes (see the release notes). Tested on Linux with made-up data
+  and by CI on Windows; released on 22 Dec 2026 at Rihards' word.
 - The control API is the same shape as 1.x except `copy`/`open_url` are gone (the window does them itself)
   and settings no longer have `eth_ip`/`hot_ip`. `config.json` from 1.x is read as it is.
 - Open question (from 1.13): Rihards saw 103 Ethernet vs 7 hotspot connections in qBittorrent although the
