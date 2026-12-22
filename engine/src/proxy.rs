@@ -548,8 +548,8 @@ impl Proxy {
             self.failed.fetch_add(1, Relaxed);
             return reply(client, 5).await; // connection refused
         };
-        reply(client, OK).await?;
 
+        // In the books before the app hears about it, so whoever closes a link's connections can't miss this one
         let conn = Arc::new(Conn {
             link: link.clone(),
             started: Instant::now(),
@@ -563,6 +563,10 @@ impl Proxy {
         link.active.fetch_add(1, Relaxed);
         link.opened.fetch_add(1, Relaxed);
         let _registered = Registered { proxy: self, id, link: &link };
+        if self.passthrough.load(Relaxed) && self.links().iter().skip(1).any(|l| Arc::ptr_eq(l, &link)) {
+            return reply(client, 5).await; // turned off while connecting: the app tries again, over the normal route
+        }
+        reply(client, OK).await?;
 
         let (mut client_r, mut client_w) = tokio::io::split(client);
         let (remote_r, remote_w) = remote.into_split();

@@ -310,14 +310,14 @@ fn qbittorrent_is_set_up_and_put_back() {
     // removing qBittorrent while on gives its settings back right away
     c.power_on();
     c.update_settings(&json!({"qbt_auto": false})).unwrap();
-    for _ in 0..100 {
-        if c.cfg().qbt_saved.is_none() {
-            break;
+    for _ in 0..500 {
+        if c.status()["qbt"]["state"] == "disabled" {
+            break; // the last step, after the settings are back
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(c.cfg().qbt_saved.is_none());
     assert_eq!(c.status()["qbt"]["state"], "disabled");
+    assert!(c.cfg().qbt_saved.is_none());
 }
 
 #[test]
@@ -336,9 +336,9 @@ fn qbittorrent_problems_are_reported() {
 fn leftover_qbittorrent_settings_are_restored_at_start() {
     let (url, log) = crate::qbt::tests::fake_qbt(false);
     let r = rig(json!({"qbt_url": url, "qbt_saved": {"proxy_port": 4321}}), vec![]);
-    for _ in 0..200 {
-        if r.ctl.cfg().qbt_saved.is_none() {
-            break;
+    for _ in 0..500 {
+        if load_cfg(&r.path).qbt_saved.is_none() {
+            break; // saved, so nothing writes the file any more
         }
         std::thread::sleep(Duration::from_millis(20));
     }
