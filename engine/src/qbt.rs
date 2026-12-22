@@ -185,11 +185,19 @@ fn unreachable_error() -> QbtError {
 
 /// From qBittorrent's current settings: (what to remember, what to set).
 fn plan(cur: &Map<String, Value>, port: u16) -> (Map<String, Value>, Map<String, Value>) {
-    let saved: Map<String, Value> = MANAGED_KEYS.iter().filter_map(|k| cur.get(*k).map(|v| (k.to_string(), v.clone()))).collect();
+    let mut saved: Map<String, Value> = MANAGED_KEYS.iter().filter_map(|k| cur.get(*k).map(|v| (k.to_string(), v.clone()))).collect();
+    let named = cur.get("proxy_type").is_some_and(Value::is_string);
+    // Already pointed at DualLink (set by hand, or left over from a crash): putting that "back" would leave
+    // qBittorrent on a proxy that isn't running, so remember "no proxy" instead.
+    let ours = cur.get("proxy_ip").and_then(Value::as_str).is_some_and(|ip| ip == "127.0.0.1" || ip == "localhost")
+        && cur.get("proxy_port").and_then(Value::as_u64) == Some(port.into());
+    if ours && saved.contains_key("proxy_type") {
+        saved.insert("proxy_type".into(), if named { json!("None") } else { json!(0) });
+    }
     let int = |k: &str| cur.get(k).and_then(Value::as_i64).unwrap_or(0);
     let mut new = Map::new();
     // qBittorrent 5 uses a name for the proxy type, 4.x uses a number (2 = SOCKS5)
-    new.insert("proxy_type".into(), if cur.get("proxy_type").is_some_and(Value::is_string) { json!("SOCKS5") } else { json!(2) });
+    new.insert("proxy_type".into(), if named { json!("SOCKS5") } else { json!(2) });
     let wanted = [
         ("proxy_ip", json!("127.0.0.1")),
         ("proxy_port", json!(port)),
@@ -239,6 +247,16 @@ pub mod tests {
         let (_, new) = plan(cur.as_object().unwrap(), 1080);
         assert_eq!(new["proxy_type"], 2);
         assert_eq!(new["max_connec"], 900);
+    }
+
+    #[test]
+    fn duallink_itself_is_never_remembered_as_the_users_proxy() {
+        let cur = json!({"proxy_type": "SOCKS5", "proxy_ip": "127.0.0.1", "proxy_port": 1080});
+        assert_eq!(plan(cur.as_object().unwrap(), 1080).0["proxy_type"], "None");
+        let other = json!({"proxy_type": "SOCKS5", "proxy_ip": "127.0.0.1", "proxy_port": 9050}); // e.g. Tor
+        assert_eq!(plan(other.as_object().unwrap(), 1080).0["proxy_type"], "SOCKS5");
+        let v4 = json!({"proxy_type": 2, "proxy_ip": "127.0.0.1", "proxy_port": 1080});
+        assert_eq!(plan(v4.as_object().unwrap(), 1080).0["proxy_type"], 0);
     }
 
     /// A pretend qBittorrent Web UI. Returns its address and the list of requests it received.

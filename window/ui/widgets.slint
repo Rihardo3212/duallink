@@ -1,55 +1,52 @@
-// DualLink's colours and the small building blocks every screen uses.
-import { Palette } from "std-widgets.slint";
+// DualLink's look: colours, type and the small building blocks every screen uses.
+//
+// The idea comes from the logo: a blue and an orange lane merge into one. Colour belongs to the connections
+// (Th.link) and to states (good, warn, bad); everything else is ink on paper, and so is what comes out of
+// the merge. Buttons and switches have no colour of their own.
+import { Palette, ScrollView } from "std-widgets.slint";
+import "../../assets/fonts/Barlow-Regular.ttf";
+import "../../assets/fonts/Barlow-Medium.ttf";
+import "../../assets/fonts/Barlow-SemiBold.ttf";
 
 export global Th {
+    out property <string> font: "Barlow";
     out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
-    out property <color> bg: dark ? #16181d : #f3f5f9;
-    out property <color> panel: dark ? #1f2228 : #fbfbfd;
-    out property <color> card: dark ? #ffffff12 : #ffffffc8;
-    out property <color> card-stroke: dark ? #ffffff1c : #00000014;
-    out property <color> inner: dark ? #ffffff0c : #f7f8fa99;
-    out property <color> inner-stroke: dark ? #ffffff16 : #00000012;
-    out property <color> line: dark ? #ffffff1a : #00000014;
-    out property <color> text: dark ? #e9ecf2 : #161a23;
-    out property <color> muted: dark ? #9aa2b4 : #5e6678;
-    out property <color> faint: dark ? #6b7285 : #8d94a3;
-    out property <color> on: dark ? #2fd67b : #16a35a;
-    out property <color> warn: dark ? #ffc84d : #b8740a;
-    out property <color> bad: dark ? #ff5d6c : #d13438;
-    out property <color> toast: dark ? #2b2f38 : #ffffff;
-    out property <color> accent: dark ? #4cc2ff : #005fb8;
-    out property <color> accent-ink: dark ? #000000 : #ffffff;
-    out property <color> warn-ink: dark ? #1b1600 : #ffffff;
-    out property <color> button: dark ? #ffffff14 : #ffffffd0;
-    out property <color> button-hover: dark ? #ffffff20 : #f1f3f7;
-    out property <color> button-stroke: dark ? #ffffff1e : #0000001c;
-    out property <color> scrim: dark ? #00000080 : #0000004d;
+    out property <color> bg: dark ? #10151b : #edf0f3;
+    out property <color> card: dark ? #19202a : #ffffff;
+    out property <color> inset: dark ? #222b37 : #f3f5f8;
+    out property <color> line: dark ? #2d3744 : #d8dee6;
+    out property <color> edge: dark ? #4a5768 : #a9b3bf;   // the outline of things you can click
+    out property <color> ink: dark ? #eef2f7 : #141b24;
+    out property <color> ink-inverse: dark ? #10151b : #ffffff;
+    out property <color> muted: dark ? #a3afbe : #515d6b;
+    out property <color> faint: dark ? #8290a1 : #66727f;
+    out property <color> good: dark ? #45cf8d : #117a4b;
+    out property <color> warn: dark ? #f0c64f : #8a5a00;
+    out property <color> bad: dark ? #ff7b7b : #c02c2c;
+    out property <color> scrim: dark ? #000000a0 : #141b2466;
 
-    // 0 muted, 1 good, 2 warning, 3 bad, 4 quietly good
+    // the connections, always in this order: Ethernet, hotspot, first and second extra
+    pure public function link(slot: int) -> color {
+        slot == 0 ? (dark ? #3f86f5 : #1f6feb) : slot == 1 ? (dark ? #e87722 : #e0661a) : slot == 2 ? (dark ? #9273ec : #7a5bd6) : (dark ? #12a594 : #0f9384)
+    }
+    // 0 muted, 1 good, 2 warning, 3 bad
     pure public function tone(t: int) -> color {
-        t == 1 ? on : t == 2 ? warn : t == 3 ? bad : t == 4 ? on.mix(muted, 0.55) : muted
+        t == 1 ? good : t == 2 ? warn : t == 3 ? bad : muted
     }
 }
 
 export component T inherits Text {
-    color: Th.text;
-    font-size: 13px;
+    color: Th.ink;
+    font-size: 14px;
     vertical-alignment: center;
 }
 
 // Text that wraps onto more lines instead of being cut off.
 export component Wrap inherits Text {
     color: Th.muted;
-    font-size: 12.5px;
+    font-size: 13.5px;
     wrap: word-wrap;
     horizontal-stretch: 1;
-}
-
-export component SectionTitle inherits Text {
-    color: Th.muted;
-    font-size: 12px;
-    font-weight: 600;
-    letter-spacing: 1px;
 }
 
 export component Divider inherits Rectangle {
@@ -59,45 +56,20 @@ export component Divider inherits Rectangle {
 
 export component Card inherits Rectangle {
     background: Th.card;
-    border-color: Th.card-stroke;
-    border-width: 1px;
-    border-radius: 16px;
+    border-radius: 10px;
 }
 
-export component Btn inherits Rectangle {
-    in property <string> text;
-    in property <bool> primary;
-    in property <bool> small;
+// Keyboard focus and clicks for everything that can be pressed.
+export component Press inherits Rectangle {
     in property <bool> enabled: true;
-    in property <color> fill: primary ? Th.accent : Th.button;
-    in property <color> ink: primary ? Th.accent-ink : Th.text;
-    in property <color> stroke: primary ? self.fill : Th.button-stroke;
+    in property <string> label;
+    out property <bool> hover: touch.has-hover;
+    out property <bool> down: touch.pressed;
+    in property <length> round: 8px;
     callback clicked();
-
-    height: small ? 26px : 32px;
-    min-width: label.preferred-width + (small ? 22px : 28px);
-    max-width: self.min-width;
-    horizontal-stretch: 0;
-    vertical-stretch: 0;
-    border-radius: 5px;
-    border-width: 1px;
-    border-color: fs.has-focus ? Th.accent : root.stroke;
-    background: !root.enabled ? root.fill : touch.pressed ? root.fill.mix(Th.text, 0.82) : touch.has-hover ? root.fill.mix(Th.text, 0.9) : root.fill;
-    opacity: root.enabled ? 1 : 0.45;
-    accessible-role: button;
-    accessible-label: root.text;
-    accessible-action-default => { root.clicked(); }
-
-    label := Text {
-        text: root.text;
-        color: root.ink;
-        font-size: root.small ? 12.5px : 13px;
-        font-weight: root.primary ? 600 : 400;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
     fs := FocusScope {
         enabled: root.enabled;
+        focus-on-click: false;
         key-pressed(e) => {
             if (e.text == " " || e.text == "\n") {
                 root.clicked();
@@ -108,13 +80,114 @@ export component Btn inherits Rectangle {
     }
     touch := TouchArea {
         enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
+    }
+    if fs.has-focus : Rectangle {
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-radius: root.round + 3px;
+        border-width: 2px;
+        border-color: Th.ink;
+    }
+}
+
+export component Icon inherits Rectangle {
+    in property <string> commands;
+    in property <color> tint: Th.ink;
+    in property <length> size: 20px;
+    in property <length> line: 2px;          // in the 24 x 24 box
+    width: root.size;
+    height: root.size;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: root.commands;
+        stroke: root.tint;
+        stroke-width: root.line * (root.size / 24px);
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+}
+
+export component Btn inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> small;
+    in property <bool> quiet;
+    in property <bool> enabled: true;
+    in property <string> icon;               // an outline in a 24 x 24 box
+    in property <color> ink: primary ? Th.ink-inverse : Th.ink;
+    property <color> fill: primary ? Th.ink : Th.card;
+    callback clicked();
+
+    height: small ? 28px : 36px;
+    min-width: row.preferred-width;
+    max-width: self.min-width;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 8px;
+    border-width: root.primary || root.quiet ? 0 : 1px;
+    border-color: Th.edge;
+    background: root.primary ? (press.down ? Th.ink.mix(Th.bg, 0.75) : press.hover ? Th.ink.mix(Th.bg, 0.87) : Th.ink)
+        : press.down ? Th.ink.with-alpha(0.14) : press.hover ? Th.ink.with-alpha(0.07) : transparent;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.clicked(); }
+
+    row := HorizontalLayout {
+        padding-left: root.quiet ? 8px : root.small ? 12px : 16px;
+        padding-right: self.padding-left;
+        spacing: 8px;
+        alignment: center;
+        if root.icon != "" : VerticalLayout {
+            alignment: center;
+            Icon { commands: root.icon; tint: root.ink; size: 15px; line: 2.6px; }
+        }
+        Text {
+            text: root.text;
+            color: root.ink;
+            font-size: root.small ? 13px : 14px;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+    }
+    press := Press {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+export global Icons {
+    out property <string> power: "M 7.2 5.8 A 8 8 0 1 0 16.8 5.8 M 12 2.5 L 12 11.5";
+    out property <string> cross: "M 5 5 L 19 19 M 19 5 L 5 19";
+    out property <string> plus: "M 12 4 L 12 20 M 4 12 L 20 12";
+    out property <string> check: "M 4 13 L 9.5 18.5 L 20 6";
+    out property <string> down: "M 5 9 L 12 16 L 19 9";
+    out property <string> up: "M 5 15 L 12 8 L 19 15";
+    out property <string> alert: "M 12 3 L 22 20 L 2 20 Z M 12 10 L 12 14 M 12 17 L 12 17.1";
+    out property <string> info: "M 12 11 L 12 17 M 12 7 L 12 7.1 M 21 12 A 9 9 0 1 1 3 12 A 9 9 0 1 1 21 12 Z";
+    // a network socket, a phone, and a globe for anything else
+    pure public function link(kind: string) -> string {
+        kind == "eth" ? "M 4 20 L 4 8 L 8 8 L 8 4 L 16 4 L 16 8 L 20 8 L 20 20 Z M 9 20 L 9 15.5 M 12 20 L 12 15.5 M 15 20 L 15 15.5"
+        : kind == "hot" ? "M 7 3 L 17 3 L 17 21 L 7 21 Z M 11 17.5 L 13 17.5"
+        : "M 21 12 A 9 9 0 1 1 3 12 A 9 9 0 1 1 21 12 Z M 3 12 L 21 12 M 12 3 C 7.5 8 7.5 16 12 21 C 16.5 16 16.5 8 12 3"
     }
 }
 
 export component Link inherits Rectangle {
     in property <string> text;
-    in property <length> size: 13px;
+    in property <length> size: 14px;
     callback clicked();
     height: label.preferred-height + 4px;
     width: label.preferred-width;
@@ -125,13 +198,16 @@ export component Link inherits Rectangle {
     label := Text {
         text: root.text;
         font-size: root.size;
-        color: touch.has-hover ? Th.accent.mix(Th.text, 0.75) : Th.accent;
+        font-weight: 500;
+        color: Th.ink;
         vertical-alignment: center;
     }
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+    Rectangle {
+        y: parent.height - 3px;
+        height: 1px;
+        background: press.hover ? Th.ink : Th.edge;
     }
+    press := Press { width: 100%; height: 100%; round: 3px; clicked => { root.clicked(); } }
 }
 
 // An on/off switch. It only shows what it is told: the app decides what a click changes.
@@ -139,93 +215,71 @@ export component Toggle inherits Rectangle {
     in property <bool> checked;
     in property <string> label;
     callback toggled(bool);
-    width: 40px;
-    height: 20px;
+    width: 38px;
+    height: 22px;
     horizontal-stretch: 0;
     vertical-stretch: 0;
-    border-radius: 10px;
-    border-width: 1px;
-    border-color: fs.has-focus ? Th.text : root.checked ? Th.accent : Th.faint;
-    background: root.checked ? Th.accent : transparent;
+    border-radius: 11px;
+    border-width: root.checked ? 0 : 1.5px;
+    border-color: press.hover ? Th.ink : Th.edge;
+    background: root.checked ? Th.ink : transparent;
     accessible-role: switch;
     accessible-label: root.label;
     accessible-checked: root.checked;
     accessible-action-default => { root.toggled(!root.checked); }
     animate background { duration: 120ms; }
     Rectangle {
-        width: touch.has-hover ? 14px : 12px;
+        width: root.checked ? 16px : 12px;
         height: self.width;
         border-radius: self.width / 2;
-        x: (root.checked ? root.width - 4px - 12px : 4px) - (self.width - 12px) / 2;
+        x: root.checked ? root.width - 19px : 5px;
         y: (root.height - self.height) / 2;
-        background: root.checked ? Th.accent-ink : Th.muted;
+        background: root.checked ? Th.ink-inverse : Th.faint;
         animate x { duration: 120ms; easing: ease-out; }
     }
-    fs := FocusScope {
-        key-pressed(e) => {
-            if (e.text == " " || e.text == "\n") {
-                root.toggled(!root.checked);
-                return accept;
-            }
-            return reject;
-        }
-    }
-    touch := TouchArea {
-        clicked => { root.toggled(!root.checked); }
-    }
+    press := Press { width: 100%; height: 100%; round: 11px; clicked => { root.toggled(!root.checked); } }
 }
 
 export component Badge inherits Rectangle {
     in property <string> text;
     in property <color> tint;
-    width: 34px;
-    height: 34px;
-    border-radius: 9px;
+    width: 32px;
+    height: 32px;
+    border-radius: 7px;
     background: root.tint;
     horizontal-stretch: 0;
     vertical-stretch: 0;
     Text {
         text: root.text;
         color: white;
-        font-size: 11px;
-        font-weight: 700;
+        font-size: 12px;
+        font-weight: 600;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
 }
 
-// The small cross used to remove something or close a panel.
+// The small cross used to remove something.
 export component CrossBtn inherits Rectangle {
     in property <string> label;
-    in property <bool> quiet;
     callback clicked();
     width: 32px;
     height: 32px;
     horizontal-stretch: 0;
     vertical-stretch: 0;
-    border-radius: 5px;
-    border-width: root.quiet && !touch.has-hover ? 0 : 1px;
-    border-color: Th.button-stroke;
-    background: touch.has-hover ? Th.button-hover : root.quiet ? transparent : Th.button;
+    border-radius: 8px;
+    background: press.hover ? Th.ink.with-alpha(0.08) : transparent;
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
-    Path {
-        width: 10px;
-        height: 10px;
-        commands: "M 0 0 L 10 10 M 10 0 L 0 10";
-        stroke: Th.muted;
-        stroke-width: 1.4px;
-    }
-    touch := TouchArea {
-        clicked => { root.clicked(); }
-    }
+    Icon { commands: Icons.cross; size: 14px; tint: Th.muted; line: 2.6px; }
+    press := Press { width: 100%; height: 100%; clicked => { root.clicked(); } }
 }
 
 // A horizontal bar filled from the left.
 export component Meter inherits Rectangle {
     in property <float> value;
-    in property <color> tint: Th.accent;
+    in property <color> tint: Th.ink;
     height: 4px;
     border-radius: self.height / 2;
     background: Th.line;
@@ -240,19 +294,83 @@ export component Meter inherits Rectangle {
 // "127.0.0.1" in a little box, for things the user has to type somewhere else.
 export component Code inherits Rectangle {
     in property <string> text;
-    width: label.preferred-width + 12px;
-    height: 20px;
+    width: label.preferred-width + 14px;
+    height: 24px;
     horizontal-stretch: 0;
-    border-radius: 6px;
-    border-width: 1px;
-    border-color: Th.line;
-    background: Th.inner;
+    border-radius: 5px;
+    background: Th.inset;
     label := Text {
         text: root.text;
-        color: Th.text;
-        font-size: 12px;
+        color: Th.ink;
+        font-size: 13px;
         font-family: "Consolas";
         horizontal-alignment: center;
         vertical-alignment: center;
+    }
+}
+
+// Something the user should know: an icon and a sentence.
+export component NoteBox inherits Rectangle {
+    in property <string> kind;               // warn, good or info
+    in property <string> text;
+    property <color> tint: root.kind == "warn" ? Th.warn : root.kind == "good" ? Th.good : Th.muted;
+    background: root.kind == "info" ? Th.inset : root.tint.with-alpha(0.12);
+    border-radius: 8px;
+    HorizontalLayout {
+        padding: 12px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: start;
+            Icon { commands: root.kind == "warn" ? Icons.alert : root.kind == "good" ? Icons.check : Icons.info; tint: root.tint; size: 17px; }
+        }
+        Wrap { text: root.text; color: Th.ink; }
+    }
+}
+
+export component ToggleRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> description;
+    in property <bool> checked;
+    callback toggled(bool);
+    padding-top: 8px;
+    padding-bottom: 8px;
+    spacing: 16px;
+    VerticalLayout {
+        alignment: center;
+        spacing: 1px;
+        Wrap { text: root.title; color: Th.ink; font-size: 14px; font-weight: 500; }
+        if root.description != "" : Wrap { text: root.description; font-size: 13px; }
+    }
+    VerticalLayout {
+        alignment: center;
+        Toggle { checked: root.checked; label: root.title; toggled(on) => { root.toggled(on); } }
+    }
+}
+
+export component Field inherits VerticalLayout {
+    in property <string> label;
+    spacing: 5px;
+    T { text: root.label; font-weight: 500; }
+    @children
+}
+
+// A page that scrolls. Its content is laid out in a column tall enough for anything; the real height is read
+// from where the last item ends up (a layout's own estimate counts wrapped text as one line).
+export component Page inherits ScrollView {
+    in property <length> column: 1160px;
+    in property <int> to-end;
+    content-width: root.width;
+    content-height: end.y + 28px;
+    changed to-end => { self.content-y = min(0px, self.visible-height - self.content-height); }
+    VerticalLayout {
+        y: 0;
+        height: 20000px;
+        width: min(root.width, root.column);
+        x: (root.width - self.width) / 2;
+        padding: 24px;
+        padding-top: 12px;
+        alignment: start;
+        @children
+        end := Rectangle { height: 0px; }
     }
 }

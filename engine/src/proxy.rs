@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::Notify;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 /// Attempts being opened count as load, so a burst of new connections spreads over the links. But only
 /// fresh ones: an attempt still unanswered after this long is almost always to a peer that isn't there
@@ -27,6 +27,17 @@ const MIN_AGE: Duration = Duration::from_secs(120);
 /// At most one idle connection is moved per this long.
 const MOVE_EVERY: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// An app that connects but never says what it wants is dropped after this long.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// One side finished sending and the other has been silent this long: the connection is over.
+const HALF_CLOSED_IDLE: Duration = Duration::from_secs(30);
+/// How long an app gets to close its side after the server has closed.
+const LINGER: Duration = Duration::from_secs(5);
+/// How long to keep trying to listen on a port that is still being released.
+const PORT_PATIENCE: Duration = Duration::from_secs(2);
+/// How long a looked-up name (a UDP tracker) is remembered, and how long a failed look-up is.
+const DNS_KEEP: Duration = Duration::from_secs(600);
+const DNS_KEEP_FAILED: Duration = Duration::from_secs(30);
 /// A link with no data-carrying connection for this long is "unknown", not "slow".
 pub const UNKNOWN_AFTER: Duration = Duration::from_secs(60);
 
@@ -64,6 +75,8 @@ pub struct Link {
     /// DHT / UDP-tracker traffic (kept out of the speed measurements).
     pub udp: AtomicU64,
     pub active: AtomicI64,
+    /// Connection attempts that worked, and ones that didn't.
+    pub opened: AtomicU64,
     pub failures: AtomicU64,
 }
 
@@ -88,6 +101,7 @@ impl Link {
             up: AtomicU64::new(0),
             udp: AtomicU64::new(0),
             active: AtomicI64::new(0),
+            opened: AtomicU64::new(0),
             failures: AtomicU64::new(0),
         })
     }
@@ -119,6 +133,7 @@ impl Link {
         self.down.store(0, Relaxed);
         self.up.store(0, Relaxed);
         self.udp.store(0, Relaxed);
+        self.opened.store(0, Relaxed);
         self.failures.store(0, Relaxed);
         let mut c = self.ctl();
         c.rate = 0.0;
@@ -264,33 +279,33 @@ impl Proxy {
         self.server.lock_ok().as_ref().map(|s| s.port).unwrap_or(0)
     }
 
-    /// Start listening on 127.0.0.1:`port` (0 = any free port).
+    /// Start listening on 127.0.0.1:`port` (0 = any free port). Waits a moment if the port is still being released.
     pub fn start(self: &Arc<Self>, port: u16) -> Result<(), String> {
+        self.start_within(port, PORT_PATIENCE)
+    }
+
+    /// `start`, but only keep trying a busy port for `patience`. Nothing is locked while waiting, so the
+    /// rest of DualLink (the window's status, the tray) carries on meanwhile.
+    pub fn start_within(self: &Arc<Self>, port: u16, patience: Duration) -> Result<(), String> {
+        if self.is_up() {
+            return Ok(());
+        }
+        let give_up = Instant::now() + patience;
+        let listener = loop {
+            match std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                Ok(l) => break l,
+                Err(_) if Instant::now() < give_up => std::thread::sleep(Duration::from_millis(250)),
+                Err(e) => {
+                    return Err(format!(
+                        "Could not listen on port {port}: {e}. Another program (or a copy of DualLink) is using it - try a different port."
+                    ))
+                }
+            }
+        };
         let mut server = self.server.lock_ok();
         if server.is_some() {
             return Ok(());
         }
-        let mut last = None;
-        let mut listener = None;
-        for _ in 0..12 {
-            // the old listener may still be closing: retry for ~6 s
-            match std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
-                Ok(l) => {
-                    listener = Some(l);
-                    break;
-                }
-                Err(e) => {
-                    last = Some(e);
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-            }
-        }
-        let Some(listener) = listener else {
-            let e = last.map(|e| e.to_string()).unwrap_or_default();
-            return Err(format!(
-                "Could not listen on port {port}: {e}. Another program (or a copy of DualLink) is using it - try a different port."
-            ));
-        };
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let _guard = self.rt.enter();
@@ -427,16 +442,12 @@ impl Proxy {
         let _ = self.serve(&mut client).await;
     }
 
-    async fn serve(self: &Arc<Self>, client: &mut TcpStream) -> std::io::Result<()> {
-        const OK: u8 = 0;
-        async fn reply(client: &mut TcpStream, code: u8) -> std::io::Result<()> {
-            client.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await
-        }
-
+    /// Read what the app wants. None: it was told no (or isn't speaking SOCKS5), and there's nothing more to do.
+    async fn handshake(client: &mut TcpStream) -> std::io::Result<Option<Request>> {
         let mut head = [0u8; 2];
         client.read_exact(&mut head).await?;
         if head[0] != 5 {
-            return Ok(());
+            return Ok(None);
         }
         let mut methods = vec![0u8; head[1] as usize];
         client.read_exact(&mut methods).await?;
@@ -445,12 +456,8 @@ impl Proxy {
         client.read_exact(&mut req).await?;
         let (cmd, atyp) = (req[1], req[3]);
         if cmd != 1 && cmd != 3 {
-            return reply(client, 7).await; // command not supported
-        }
-        enum Target {
-            V4(Ipv4Addr),
-            V6(Ipv6Addr),
-            Name(String),
+            reply(client, 7).await?; // command not supported
+            return Ok(None);
         }
         let target = match atyp {
             1 => {
@@ -469,10 +476,21 @@ impl Proxy {
                 client.read_exact(&mut b).await?;
                 Target::V6(Ipv6Addr::from(b))
             }
-            _ => return reply(client, 8).await, // address type not supported
+            _ => {
+                reply(client, 8).await?; // address type not supported
+                return Ok(None);
+            }
         };
         let port = client.read_u16().await?;
-        if cmd == 3 {
+        Ok(Some(Request { udp: cmd == 3, target, port }))
+    }
+
+    async fn serve(self: &Arc<Self>, client: &mut TcpStream) -> std::io::Result<()> {
+        const OK: u8 = 0;
+        let _ = client.set_nodelay(true); // small messages (torrent requests, TLS) go out at once
+        let Ok(asked) = tokio::time::timeout(HANDSHAKE_TIMEOUT, Self::handshake(client)).await else { return Ok(()) };
+        let Some(Request { udp, target, port }) = asked? else { return Ok(()) };
+        if udp {
             return self.udp_associate(client).await;
         }
 
@@ -543,15 +561,30 @@ impl Proxy {
         let id = NEXT_ID.fetch_add(1, Relaxed);
         self.conns.lock_ok().insert(id, conn.clone());
         link.active.fetch_add(1, Relaxed);
+        link.opened.fetch_add(1, Relaxed);
         let _registered = Registered { proxy: self, id, link: &link };
 
         let (mut client_r, mut client_w) = tokio::io::split(client);
         let (remote_r, remote_w) = remote.into_split();
-        // when either direction ends, both sockets are closed
-        tokio::select! {
-            _ = pipe_up(&mut client_r, remote_w, &conn, self.epoch) => {}
-            _ = pipe_down(remote_r, &mut client_w, &conn, self.epoch) => {}
-            _ = conn.kill.notified() => {}
+        {
+            let up = pipe_up(&mut client_r, remote_w, &conn, self.epoch);
+            let down = pipe_down(remote_r, &mut client_w, &conn, self.epoch);
+            tokio::pin!(up, down);
+            // Each direction ends on its own: an app may finish sending and still be waiting for the answer.
+            // When an end is an error (or the link's data limit), everything is closed.
+            tokio::select! {
+                end = &mut up => if end == End::Finished {
+                    tokio::select! {
+                        _ = &mut down => {}
+                        _ = silent_for(&conn, HALF_CLOSED_IDLE) => {}
+                        _ = conn.kill.notified() => {}
+                    }
+                },
+                end = &mut down => if end == End::Finished {
+                    let _ = tokio::time::timeout(LINGER, &mut up).await;
+                },
+                _ = conn.kill.notified() => {}
+            }
         }
         Ok(())
     }
@@ -566,9 +599,12 @@ impl Proxy {
         let _open = Counted(&self.udp_assocs);
         tcp.write_all(&ok).await?;
         let mut client: Option<SocketAddr> = None; // where the app sends from
-        let mut out: HashMap<(u64, Ipv4Addr), Arc<UdpSocket>> = HashMap::new();
-        let mut dns: HashMap<String, Ipv4Addr> = HashMap::new();
-        let mut readers = JoinSet::new(); // ended when this function returns
+        let mut out = UdpOut { relay: relay.clone(), sockets: HashMap::new(), readers: JoinSet::new() };
+        let mut names: HashMap<String, (Option<Ipv4Addr>, Instant)> = HashMap::new();
+        // Names are looked up on the side, so a slow one doesn't hold up everything else (DHT); what the app
+        // sends there meanwhile waits here.
+        let mut lookups: JoinSet<(String, Option<Ipv4Addr>)> = JoinSet::new();
+        let mut waiting: HashMap<String, Vec<(u16, Vec<u8>)>> = HashMap::new();
         let mut buf = vec![0u8; 65536];
         let mut tcp_buf = [0u8; 512];
         loop {
@@ -578,47 +614,105 @@ impl Proxy {
                     Ok(0) | Err(_) => return Ok(()),
                     Ok(_) => {}
                 },
+                Some(done) = lookups.join_next(), if !lookups.is_empty() => {
+                    let Ok((name, ip)) = done else { continue };
+                    let queued = waiting.remove(&name).unwrap_or_default();
+                    names.insert(name, (ip, Instant::now()));
+                    if let (Some(ip), Some(client)) = (ip, client) {
+                        for (port, payload) in queued {
+                            out.send(self, client, ip, port, &payload).await;
+                        }
+                    }
+                }
                 r = relay.recv_from(&mut buf) => {
                     let Ok((n, from)) = r else { continue }; // e.g. "port unreachable" on Windows: ignore
                     if *client.get_or_insert(from) != from {
                         continue; // wrong sender
                     }
                     let Some((host, port, payload)) = parse_udp_request(&buf[..n]) else { continue };
-                    let ip = match host {
-                        UdpHost::Ip(ip) => ip,
-                        UdpHost::Name(name) => match dns.get(&name) {
-                            Some(ip) => *ip,
-                            None => {
-                                let lookup = tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((name.as_str(), port)));
-                                let found = match lookup.await {
-                                    Ok(Ok(mut it)) => it.find_map(|a| match a.ip() { IpAddr::V4(v4) => Some(v4), _ => None }),
-                                    _ => None,
-                                };
-                                let Some(ip) = found else { continue };
-                                dns.insert(name, ip);
-                                ip
-                            }
-                        },
-                    };
-                    let Some(link) = self.udp_link() else { continue };
-                    let local = link.ip().unwrap_or(Ipv4Addr::UNSPECIFIED);
-                    // a new address (a reconnected phone) needs a new socket
-                    let socket = match out.get(&(link.id, local)) {
-                        Some(s) => s.clone(),
-                        None => {
-                            let Ok(s) = UdpSocket::bind((local, 0)).await else { continue };
-                            let s = Arc::new(s);
-                            out.insert((link.id, local), s.clone());
-                            readers.spawn(udp_from_remote(s.clone(), relay.clone(), from, link.clone()));
-                            s
+                    let name = match host {
+                        UdpHost::Ip(ip) => {
+                            out.send(self, from, ip, port, payload).await;
+                            continue;
                         }
+                        UdpHost::Name(name) => name,
                     };
-                    if socket.send_to(payload, (ip, port)).await.is_ok() {
-                        link.udp.fetch_add(payload.len() as u64, Relaxed);
-                        self.udp_packets.fetch_add(1, Relaxed);
+                    match names.get(&name) {
+                        Some((Some(ip), at)) if at.elapsed() < DNS_KEEP => out.send(self, from, *ip, port, payload).await,
+                        Some((None, at)) if at.elapsed() < DNS_KEEP_FAILED => {}
+                        _ => {
+                            let queue = waiting.entry(name.clone()).or_insert_with(|| {
+                                lookups.spawn(lookup_v4(name, port));
+                                Vec::new()
+                            });
+                            if queue.len() < 16 {
+                                queue.push((port, payload.to_vec()));
+                            }
+                        }
                     }
                 }
             }
+        }
+    }
+}
+
+enum Target {
+    V4(Ipv4Addr),
+    V6(Ipv6Addr),
+    Name(String),
+}
+
+/// What an app asked for: a connection to `target`, or (udp) a way to send UDP.
+struct Request {
+    udp: bool,
+    target: Target,
+    port: u16,
+}
+
+async fn reply(client: &mut TcpStream, code: u8) -> std::io::Result<()> {
+    client.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await
+}
+
+async fn lookup_v4(name: String, port: u16) -> (String, Option<Ipv4Addr>) {
+    let found = match tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((name.as_str(), port))).await {
+        Ok(Ok(mut it)) => it.find_map(|a| match a.ip() {
+            IpAddr::V4(v4) => Some(v4),
+            _ => None,
+        }),
+        _ => None,
+    };
+    (name, found)
+}
+
+/// The sockets one app's UDP goes out over: one per link.
+struct UdpOut {
+    relay: Arc<UdpSocket>,
+    /// Link -> (its address, the socket bound to it, the task passing replies back).
+    sockets: HashMap<u64, (Ipv4Addr, Arc<UdpSocket>, AbortHandle)>,
+    /// Ended together with the association.
+    readers: JoinSet<()>,
+}
+
+impl UdpOut {
+    async fn send(&mut self, proxy: &Proxy, client: SocketAddr, ip: Ipv4Addr, port: u16, payload: &[u8]) {
+        let Some(link) = proxy.udp_link() else { return };
+        let local = link.ip().unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let socket = match self.sockets.get(&link.id) {
+            Some((addr, socket, _)) if *addr == local => socket.clone(),
+            _ => {
+                // the first packet, or the link has a new address (a reconnected phone): a new socket
+                let Ok(socket) = UdpSocket::bind((local, 0)).await else { return };
+                let socket = Arc::new(socket);
+                let reader = self.readers.spawn(udp_from_remote(socket.clone(), self.relay.clone(), client, link.clone()));
+                if let Some((_, _, old)) = self.sockets.insert(link.id, (local, socket.clone(), reader)) {
+                    old.abort();
+                }
+                socket
+            }
+        };
+        if socket.send_to(payload, (ip, port)).await.is_ok() {
+            link.udp.fetch_add(payload.len() as u64, Relaxed);
+            proxy.udp_packets.fetch_add(1, Relaxed);
         }
     }
 }
@@ -658,40 +752,71 @@ async fn connect_via(link: &Link, dest: SocketAddr) -> std::io::Result<TcpStream
         _ => {}
     }
     match tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(dest)).await {
-        Ok(r) => r,
+        Ok(Ok(stream)) => {
+            let _ = stream.set_nodelay(true);
+            Ok(stream)
+        }
+        Ok(Err(e)) => Err(e),
         Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
     }
 }
 
+/// How one direction of a connection ended.
+#[derive(PartialEq)]
+enum End {
+    /// The sender is done; the other direction may still have something to say.
+    Finished,
+    /// An error, or the link's data limit was reached.
+    Broken,
+}
+
 /// App -> internet.
-async fn pipe_up(from: &mut tokio::io::ReadHalf<&mut TcpStream>, mut to: OwnedWriteHalf, conn: &Conn, epoch: Instant) {
+async fn pipe_up(from: &mut tokio::io::ReadHalf<&mut TcpStream>, mut to: OwnedWriteHalf, conn: &Conn, epoch: Instant) -> End {
     let mut buf = vec![0u8; 8 * 1024];
     loop {
         let n = match from.read(&mut buf).await {
-            Ok(0) | Err(_) => return,
+            Ok(0) => return End::Finished, // dropping `to` tells the server
             Ok(n) => n,
+            Err(_) => return End::Broken,
         };
         conn.link.up.fetch_add(n as u64, Relaxed);
         conn.add(n as u64, epoch);
         if to.write_all(&buf[..n]).await.is_err() || conn.link.over_quota() {
-            return;
+            return End::Broken;
         }
     }
 }
 
 /// Internet -> app.
-async fn pipe_down(mut from: OwnedReadHalf, to: &mut tokio::io::WriteHalf<&mut TcpStream>, conn: &Conn, epoch: Instant) {
+async fn pipe_down(mut from: OwnedReadHalf, to: &mut tokio::io::WriteHalf<&mut TcpStream>, conn: &Conn, epoch: Instant) -> End {
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         let n = match from.read(&mut buf).await {
-            Ok(0) | Err(_) => return,
+            Ok(0) => {
+                let _ = to.shutdown().await; // tells the app
+                return End::Finished;
+            }
             Ok(n) => n,
+            Err(_) => return End::Broken,
         };
         conn.link.down.fetch_add(n as u64, Relaxed);
         conn.add(n as u64, epoch);
         if to.write_all(&buf[..n]).await.is_err() || conn.link.over_quota() {
+            return End::Broken;
+        }
+    }
+}
+
+/// Returns once nothing has moved on the connection for (at least) `limit`.
+async fn silent_for(conn: &Conn, limit: Duration) {
+    let mut seen = conn.bytes.load(Relaxed);
+    loop {
+        tokio::time::sleep(limit).await;
+        let now = conn.bytes.load(Relaxed);
+        if now == seen {
             return;
         }
+        seen = now;
     }
 }
 
@@ -720,15 +845,19 @@ fn parse_udp_request(data: &[u8]) -> Option<(UdpHost, u16, &[u8])> {
 /// Replies from the internet on one link's socket go back to the app, with the SOCKS5 UDP header in front.
 async fn udp_from_remote(socket: Arc<UdpSocket>, relay: Arc<UdpSocket>, client: SocketAddr, link: Arc<Link>) {
     let mut buf = vec![0u8; 65536 + 10];
+    let mut errors = 0u32;
     loop {
         let (n, from) = match socket.recv_from(&mut buf[10..]).await {
             Ok(r) => r,
             Err(_) => {
-                // "port unreachable" from a dead DHT node: normal, carry on
-                tokio::time::sleep(Duration::from_millis(1)).await;
+                // "port unreachable" from a dead DHT node: normal, carry on. Nothing but errors (the adapter
+                // is gone): don't spin.
+                errors += 1;
+                tokio::time::sleep(Duration::from_millis(if errors < 100 { 1 } else { 250 })).await;
                 continue;
             }
         };
+        errors = 0;
         let SocketAddr::V4(from) = from else { continue };
         link.udp.fetch_add(n as u64, Relaxed);
         buf[..4].copy_from_slice(&[0, 0, 0, 1]);
@@ -911,6 +1040,55 @@ mod tests {
         std::net::TcpListener::bind(("127.0.0.1", port)).expect("the port is free after stop()");
     }
 
+    /// Some apps say "that's my whole request" by closing their sending side, then wait for the answer.
+    #[test]
+    fn an_app_that_finished_sending_still_gets_its_answer() {
+        let (p, a, b) = two_links();
+        p.start(0).unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut request = Vec::new();
+            s.read_to_end(&mut request).unwrap(); // returns once the app has finished sending
+            assert_eq!(request, b"request");
+            std::thread::sleep(Duration::from_millis(200));
+            s.write_all(&vec![9u8; 300_000]).unwrap();
+        });
+        let (mut s, code) = socks_connect(p.port(), &v4_request(target));
+        assert_eq!(code, 0);
+        s.write_all(b"request").unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut answer = Vec::new();
+        s.read_to_end(&mut answer).unwrap();
+        assert_eq!(answer.len(), 300_000, "the whole answer arrives");
+        drop(s);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(a.active.load(Relaxed) + b.active.load(Relaxed), 0);
+        assert_eq!(a.opened.load(Relaxed) + b.opened.load(Relaxed), 1);
+        p.stop();
+    }
+
+    #[test]
+    fn waiting_for_a_busy_port_holds_nothing_up() {
+        let (p, _a, _b) = two_links();
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let began = Instant::now();
+        assert!(p.start_within(port, Duration::ZERO).is_err());
+        assert!(began.elapsed() < Duration::from_millis(200));
+        let p2 = p.clone();
+        let starting = std::thread::spawn(move || p2.start(port));
+        std::thread::sleep(Duration::from_millis(100));
+        let asked = Instant::now();
+        assert!(!p.is_up());
+        assert!(asked.elapsed() < Duration::from_millis(100), "the window can still ask for the status");
+        drop(taken); // the port is released: it starts after all
+        starting.join().unwrap().unwrap();
+        assert_eq!(p.port(), port);
+        p.stop();
+    }
+
     #[test]
     fn names_are_resolved_and_failures_reported() {
         let (p, a, b) = two_links();
@@ -1014,6 +1192,17 @@ mod tests {
         assert_eq!(&buf[10..n], b"dht ping");
         assert_eq!(a.udp.load(Relaxed), 16, "UDP stays on the first link, counted both ways");
         assert_eq!(a.down.load(Relaxed), 0, "and out of the speed measurement");
+
+        // a tracker given by name: looked up on the side, then sent (twice: queued, then remembered)
+        for _ in 0..2 {
+            let mut packet = vec![0, 0, 0, 3, 9];
+            packet.extend_from_slice(b"localhost");
+            packet.extend_from_slice(&server_port.to_be_bytes());
+            packet.extend_from_slice(b"announce");
+            app.send_to(&packet, ("127.0.0.1", relay_port)).unwrap();
+            let (n, _) = app.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[10..n], b"announce");
+        }
 
         drop(tcp); // closing the TCP connection ends the association
         std::thread::sleep(Duration::from_millis(300));

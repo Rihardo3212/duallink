@@ -1,0 +1,189 @@
+// The third page: what each group is for on the left, its settings on the right.
+import { ComboBox, LineEdit, AboutSlint } from "std-widgets.slint";
+import { Ui } from "state.slint";
+import { Th, T, Wrap, Card, Divider, Btn, Link, CrossBtn, Icon, Icons, ToggleRow, Field, NoteBox, Page } from "widgets.slint";
+
+component Group inherits VerticalLayout {
+    in property <string> title;
+    in property <string> about;
+    in property <bool> first;
+    if !root.first : Divider { }
+    HorizontalLayout {
+        padding-top: 22px;
+        padding-bottom: 22px;
+        spacing: 32px;
+        VerticalLayout {
+            width: 220px;
+            alignment: start;
+            spacing: 3px;
+            T { text: root.title; font-size: 16px; font-weight: 600; }
+            if root.about != "" : Wrap { text: root.about; }
+        }
+        VerticalLayout {
+            alignment: start;
+            spacing: 4px;
+            horizontal-stretch: 1;
+            @children
+        }
+    }
+}
+
+component NumberField inherits Field {
+    in property <string> key;
+    in-out property <string> value;
+    in property <InputType> kind: InputType.decimal;
+    HorizontalLayout {
+        alignment: start;
+        spacing: 8px;
+        LineEdit {
+            width: 130px;
+            text <=> root.value;
+            input-type: root.kind;
+            accepted(t) => { Ui.setting-text(root.key, t); }
+            changed has-focus => {
+                if (!self.has-focus) {
+                    Ui.setting-text(root.key, self.text);
+                }
+            }
+        }
+        @children
+    }
+}
+
+component AdapterRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> kind;
+    in property <int> slot;
+    in-out property <int> index;
+    in property <bool> removable;
+    callback removed();
+    spacing: 12px;
+    padding-bottom: 8px;
+    VerticalLayout {
+        alignment: center;
+        Icon { commands: Icons.link(root.kind); tint: Th.link(root.slot); size: 22px; }
+    }
+    T { text: root.label; font-weight: 500; width: 78px; }
+    ComboBox {
+        horizontal-stretch: 1;
+        model: Ui.adapter-labels;
+        current-index <=> root.index;
+        selected => { Ui.adapter-chosen(root.slot, self.current-index); }
+        accessible-label: root.label;
+    }
+    if root.removable : CrossBtn { label: "Remove this connection"; clicked => { root.removed(); } }
+}
+
+export component Settings inherits Page {
+    column: 880px;
+    Group {
+        title: "Connections";
+        about: "What DualLink combines. A phone that comes back under another name is found again by itself.";
+        first: true;
+        AdapterRow { label: "Ethernet"; kind: "eth"; slot: 0; index <=> Ui.eth-index; }
+        AdapterRow { label: "Hotspot"; kind: "hot"; slot: 1; index <=> Ui.hot-index; }
+        if Ui.extra-count > 0 : AdapterRow { label: "Extra"; kind: "extra"; slot: 2; index <=> Ui.extra0-index; removable: true; removed => { Ui.remove-extra(0); } }
+        if Ui.extra-count > 1 : AdapterRow { label: "Extra"; kind: "extra"; slot: 3; index <=> Ui.extra1-index; removable: true; removed => { Ui.remove-extra(1); } }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 18px;
+            padding-bottom: 4px;
+            if Ui.extra-count < 2 : Link { text: "Add another connection"; clicked => { Ui.add-extra(); } }
+            Link { text: "Refresh the list"; clicked => { Ui.refresh-adapters(); } }
+        }
+        Wrap { text: Ui.extra-hint; }
+    }
+    Group {
+        title: "Mobile data";
+        about: "Stop using the hotspot after this much. The rest continues over Ethernet.";
+        NumberField {
+            label: "Data limit";
+            key: "quota_mb";
+            value <=> Ui.quota;
+            T { text: "MB"; color: Th.muted; }
+        }
+        Wrap { text: "0 means no limit. Counted from when you turn DualLink on."; }
+    }
+    Group {
+        title: "Balancing";
+        about: "How new connections are shared out.";
+        ToggleRow {
+            title: "Favour the faster connection";
+            description: "Measures both while you download and gives the faster one more";
+            checked: Ui.s-auto;
+            toggled(on) => { Ui.setting-bool("auto", on); }
+        }
+        if Ui.s-auto : ToggleRow {
+            title: "Move idle connections to the faster one";
+            description: "Reconnects peers that have done nothing for 90 seconds";
+            checked: Ui.s-recycle;
+            toggled(on) => { Ui.setting-bool("recycle", on); }
+        }
+        if !Ui.s-auto : HorizontalLayout {
+            spacing: 20px;
+            alignment: start;
+            NumberField { label: "Ethernet share"; key: "share_eth"; value <=> Ui.share-eth; }
+            NumberField { label: "Hotspot share"; key: "share_hot"; value <=> Ui.share-hot; }
+        }
+    }
+    Group {
+        title: "Turning on";
+        about: "When DualLink starts working by itself.";
+        ToggleRow {
+            title: "When the hotspot connects";
+            description: "Plug in your phone and both connections are used";
+            checked: Ui.s-on-hotspot;
+            toggled(on) => { Ui.setting-bool("auto_on_hotspot", on); }
+        }
+        ToggleRow {
+            title: "When DualLink starts";
+            checked: Ui.s-on-start;
+            toggled(on) => { Ui.setting-bool("auto_on_start", on); }
+        }
+        ToggleRow {
+            title: "Start with Windows";
+            description: "Opens quietly in the tray";
+            checked: Ui.s-autostart;
+            toggled(on) => { Ui.setting-bool("autostart", on); }
+        }
+        ToggleRow {
+            title: "Keep running in the tray when closed";
+            description: "Apps you set up by hand need DualLink running to download";
+            checked: Ui.s-tray;
+            toggled(on) => { Ui.setting-bool("tray", on); }
+        }
+    }
+    Group {
+        title: "Proxy";
+        about: "Only change this if another program uses the same port.";
+        NumberField { label: "Port"; key: "port"; value <=> Ui.port; kind: InputType.number; }
+        Wrap { text: "Apps you set up by hand need the same number. qBittorrent gets it from DualLink."; }
+        if Ui.restart-note : VerticalLayout {
+            padding-top: 8px;
+            NoteBox { kind: "warn"; text: "The new port applies the next time you turn DualLink on."; }
+        }
+    }
+    Group {
+        title: "Updates";
+        about: Ui.version-text;
+        ToggleRow {
+            title: "Check for updates";
+            description: "Looks at DualLink's GitHub page twice a day";
+            checked: Ui.s-updates;
+            toggled(on) => { Ui.setting-bool("check_updates", on); }
+        }
+        HorizontalLayout {
+            alignment: start;
+            padding-top: 6px;
+            Btn { text: Ui.checking-updates ? "Checking…" : "Check now"; enabled: !Ui.checking-updates; clicked => { Ui.check-updates(); } }
+        }
+    }
+    Group {
+        title: "About";
+        about: "DualLink is free and open source. Its window is made with Slint.";
+        HorizontalLayout {
+            alignment: start;
+            AboutSlint { width: 150px; height: 104px; }
+        }
+    }
+}

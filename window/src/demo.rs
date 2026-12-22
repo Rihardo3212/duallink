@@ -54,7 +54,16 @@ impl DemoEngine {
         let running = st.running;
         let mut links = Vec::new();
         let mut combined = 0.0;
-        for (i, base) in [1.9 * 1048576.0, 3.3 * 1048576.0f64].into_iter().enumerate() {
+        let extra: Vec<String> = st.settings["extra"].as_array().into_iter().flatten().filter_map(|x| Some(x.as_str()?.to_string())).collect();
+        let quota = st.settings["quota_mb"].as_f64().unwrap_or(0.0) * 1048576.0;
+        let all = [
+            ("Ethernet", "Ethernet", "eth", "192.168.8.5", 1.9, 8, 812.0),
+            ("Hotspot", "Ethernet 2", "hot", "172.20.10.3", 3.3, 9, 388.0),
+            ("Wi-Fi", "Wi-Fi", "extra", "192.168.1.23", 0.8, 4, 96.0),
+            ("Ethernet 3", "Ethernet 3", "extra", "", 0.0, 0, 0.0), // chosen, but not plugged in
+        ];
+        for (i, (name, adapter, kind, ip, mib, conns, used)) in all.into_iter().take(2 + extra.len()).enumerate() {
+            let base = mib * 1048576.0;
             let hist: Vec<f64> = (0..90)
                 .map(|k| {
                     let age = (89 - k) as f64;
@@ -63,12 +72,11 @@ impl DemoEngine {
                 })
                 .collect();
             combined += hist[89];
-            let (name, adapter, kind, ip, share) =
-                [("Ethernet", "Ethernet", "eth", "192.168.8.5", 37), ("Hotspot", "Ethernet 2", "hot", "172.20.10.3", 63)][i];
             links.push(json!({
                 "name": name, "adapter": adapter, "kind": kind,
-                "ip": ip, "present": true, "connections": if running { 8 } else { 0 },
-                "failures": 0, "share": share, "speed": hist[89], "down": 0, "up": 0, "quota": 0, "over_quota": false,
+                "ip": ip, "present": !ip.is_empty(), "connections": if running { conns } else { 0 },
+                "failures": 0, "share": 50, "speed": hist[89], "used": used * 1048576.0,
+                "quota": if kind == "hot" { quota } else { 0.0 }, "over_quota": false,
                 "history": hist,
             }));
         }
@@ -81,7 +89,8 @@ impl DemoEngine {
         let n = |c: u32| if running { c } else { 0 };
         json!({
             "running": running, "combined": combined, "links": links,
-            "app_live": {"qbt": {"connections": n(9), "programs": ["qbittorrent.exe"]}, "fdm": {"connections": n(8), "programs": ["fdm.exe"]}},
+            "app_live": {"qbt": {"connections": n(9), "programs": ["qbittorrent.exe"]}, "fdm": {"connections": n(8), "programs": ["fdm.exe"]},
+                         "other": {"connections": if on("other") { n(3) } else { 0 }, "programs": ["wget.exe"]}},
             "seen_apps": {"qbt": now_ts() - 400.0, "fdm": now_ts() - 400.0},
             "apps": {"fdm": on("fdm"), "jd": on("jd"), "idm": on("idm"), "firefox": on("firefox"), "other": on("other")},
             "qbt_auto": on("qbt_auto"), "qbt": {"state": if running { "connected" } else { "off" }, "message": ""},
@@ -138,9 +147,9 @@ impl Engine for DemoEngine {
                 "ok": true, "seconds": 3.0, "refused_ipv6": 0, "failed": 0,
                 "links": [
                     {"label": "Ethernet", "adapter": "Ethernet", "windows": 2_050_000.0, "duallink": 1_990_000.0, "other": 0.0,
-                     "connections": 8, "failures": 2, "direct_apps": []},
+                     "connections": 8, "opened": 41, "failures": 12, "direct_apps": []},
                     {"label": "Hotspot", "adapter": "Ethernet 2", "windows": 3_900_000.0, "duallink": 3_420_000.0, "other": 310_000.0,
-                     "connections": 9, "failures": 31, "direct_apps": [{"name": "msedge.exe", "connections": 4}]}],
+                     "connections": 9, "opened": 22, "failures": 58, "direct_apps": [{"name": "msedge.exe", "connections": 4}]}],
                 "through": [{"name": "qbittorrent.exe", "connections": 9}, {"name": "fdm.exe", "connections": 8}],
                 "notes": [{"kind": "warn", "text": "302.7 KiB/s on hotspot isn't going through DualLink. Programs connecting over it directly: msedge.exe."}],
             }),

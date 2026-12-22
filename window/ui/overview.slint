@@ -1,0 +1,364 @@
+// The first page: a picture of what DualLink does. Your connections on the left run together in the middle
+// and go on to your apps on the right; a lane is as thick as what is moving through it. Under it, the last
+// 90 seconds.
+import { Ui, LinkItem, AppItem } from "state.slint";
+import { Th, T, Wrap, Card, Btn, Link, Toggle, Badge, Meter, Icon, Icons, Press, Page } from "widgets.slint";
+
+// A lane between two points, flat at both ends.
+component Lane inherits Rectangle {
+    in property <length> x0;
+    in property <length> y0;
+    in property <length> x1;
+    in property <length> y1;
+    in property <length> thick;
+    in property <color> tint;
+    in property <bool> broken;               // nothing can pass: a dashed line
+    property <length> mid: (x0 + x1) / 2;
+    property <length> h: max(root.thick, 1.6px) / 2;
+    pure function px(t: float) -> length {
+        (1 - t) * (1 - t) * (1 - t) * x0 + 3 * (1 - t) * t * mid + t * t * t * x1
+    }
+    pure function py(t: float) -> length {
+        ((1 - t) * (1 - t) * (1 - t) + 3 * (1 - t) * (1 - t) * t) * y0 + (3 * (1 - t) * t * t + t * t * t) * y1
+    }
+    if !root.broken : Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: root.width / 1px;
+        viewbox-height: root.height / 1px;
+        fill: root.tint;
+        MoveTo { x: root.x0 / 1px; y: (root.y0 - root.h) / 1px; }
+        CubicTo {
+            control-1-x: root.mid / 1px; control-1-y: (root.y0 - root.h) / 1px;
+            control-2-x: root.mid / 1px; control-2-y: (root.y1 - root.h) / 1px;
+            x: root.x1 / 1px; y: (root.y1 - root.h) / 1px;
+        }
+        LineTo { x: root.x1 / 1px; y: (root.y1 + root.h) / 1px; }
+        CubicTo {
+            control-1-x: root.mid / 1px; control-1-y: (root.y1 + root.h) / 1px;
+            control-2-x: root.mid / 1px; control-2-y: (root.y0 + root.h) / 1px;
+            x: root.x0 / 1px; y: (root.y0 + root.h) / 1px;
+        }
+        Close { }
+    }
+    // (a stroked path is scaled down by its line's width to fit: make room for it, so 1 stays 1)
+    if root.broken : Rectangle {
+        for k in 9 : Path {
+            x: -0.8px;
+            y: -0.8px;
+            width: root.width + 1.6px;
+            height: root.height + 1.6px;
+            viewbox-width: root.width / 1px;
+            viewbox-height: root.height / 1px;
+            stroke: root.tint;
+            stroke-width: 1.6px;
+            MoveTo { x: root.px((k + 0.2) / 9) / 1px; y: root.py((k + 0.2) / 9) / 1px; }
+            LineTo { x: root.px((k + 0.75) / 9) / 1px; y: root.py((k + 0.75) / 9) / 1px; }
+        }
+    }
+}
+
+// state: 0 off, 1 off and not connected, 2 in use, 3 waiting for it to connect, 4 data limit reached, 5 not chosen
+component LinkCard inherits Card {
+    in property <LinkItem> link;
+    in property <int> slot;
+    property <bool> lit: root.link.state == 0 || root.link.state == 2;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: root.link.name + ", " + root.link.sub + ". Change in Settings";
+    accessible-action-default => { root.clicked(); }
+    background: press.hover ? Th.inset : Th.card;
+    HorizontalLayout {
+        padding: 14px;
+        padding-top: 0;
+        padding-bottom: 0;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Icon { commands: Icons.link(root.link.kind); tint: root.lit ? Th.link(root.slot) : Th.faint; size: 22px; }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+            HorizontalLayout {
+                spacing: 6px;
+                T { text: root.link.name; font-size: 15px; font-weight: 600; overflow: elide; horizontal-stretch: 1; }
+                if root.link.num != "" : HorizontalLayout {
+                    spacing: 3px;
+                    horizontal-stretch: 0;
+                    T { text: root.link.num; font-size: 19px; font-weight: 600; }
+                    T { text: root.link.unit; font-size: 13px; color: Th.muted; }
+                }
+            }
+            T { text: root.link.sub; font-size: 13px; color: root.link.state == 4 ? Th.warn : Th.muted; overflow: elide; }
+            if root.link.data != "" : T { text: root.link.data; font-size: 13px; color: Th.muted; overflow: elide; }
+            if root.link.bar >= 0 : VerticalLayout {
+                padding-top: 3px;
+                Meter { value: root.link.bar; tint: root.link.bar >= 0.9 ? Th.warn : Th.link(root.slot); }
+            }
+        }
+    }
+    press := Press { width: 100%; height: 100%; round: 10px; clicked => { root.clicked(); } }
+}
+
+component AppCard inherits Card {
+    in property <AppItem> app;
+    callback setup();
+    callback toggled(bool);
+    background: press.hover ? Th.inset : Th.card;
+    accessible-role: button;
+    accessible-label: root.app.name + ", " + root.app.status + ". Show the set-up steps";
+    accessible-action-default => { root.setup(); }
+    press := Press { width: 100%; height: 100%; round: 10px; clicked => { root.setup(); } }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 14px;
+        spacing: 11px;
+        VerticalLayout {
+            alignment: center;
+            Badge { text: root.app.badge; tint: root.app.color; opacity: root.app.on ? 1 : 0.55; }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 1px;
+            horizontal-stretch: 1;
+            T { text: root.app.name; font-size: 14.5px; font-weight: 600; overflow: elide; }
+            T { text: root.app.status; font-size: 13px; color: Th.tone(root.app.tone); overflow: elide; }
+        }
+        if root.app.fix : VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Btn { text: "Set up"; small: true; clicked => { root.setup(); } }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Toggle {
+                checked: root.app.on;
+                label: "Use DualLink with " + root.app.name;
+                toggled(on) => { root.toggled(on); }
+            }
+        }
+    }
+}
+
+export component Overview inherits Page {
+    flow := Rectangle {
+        property <length> w: root.width > root.column ? root.column - 48px : root.width - 48px;
+        property <length> left-w: clamp(self.w * 0.28, 222px, 310px);
+        property <length> right-w: clamp(self.w * 0.32, 252px, 350px);
+        property <length> card-h: 86px;
+        property <length> app-h: 56px;
+        property <length> gap: 10px;
+        property <length> left-h: Ui.links.length * (card-h + gap) - gap;
+        // the last place on the right is "Add an app"
+        property <length> apps-h: Ui.apps.length == 0 ? 124px : Ui.apps.length * (app-h + gap) - gap;
+        property <length> right-h: apps-h + (Ui.apps.length == 0 ? 0px : 46px);
+        // both sides are level with the middle, as far as there's room
+        property <length> left-y: clamp(self.hub-y - self.left-h / 2, 0px, self.height - self.left-h);
+        property <length> right-y: clamp(self.hub-y - self.apps-h / 2, 0px, self.height - self.right-h);
+        property <length> hub-d: clamp(self.w - self.left-w - self.right-w - 170px, 136px, 184px);
+        property <length> hub-x: self.left-w + (self.w - self.left-w - self.right-w) / 2;
+        property <length> hub-y: self.height / 2 - 46px;
+        property <length> widest: 74px;
+        // as tall as the window allows, so the graph sits at the bottom
+        height: max(max(self.left-h, self.right-h), max(self.hub-d + 104px, root.height - 218px));
+
+        for link[i] in Ui.links : Lane {
+            width: flow.w;
+            height: flow.height;
+            x: 0;
+            y: 0;
+            x0: flow.left-w;
+            y0: flow.left-y + i * (flow.card-h + flow.gap) + flow.card-h / 2;
+            x1: flow.hub-x - flow.hub-d / 2 + 8px;
+            y1: flow.hub-y + link.flow-at * flow.widest;
+            thick: link.state == 2 ? link.flow * flow.widest : 0px;
+            broken: link.state != 0 && link.state != 2;
+            tint: link.state == 2 ? Th.link(i) : Th.edge;
+        }
+        for app[i] in Ui.apps : Lane {
+            width: flow.w;
+            height: flow.height;
+            x: 0;
+            y: 0;
+            x0: flow.hub-x + flow.hub-d / 2 - 8px;
+            y0: flow.hub-y + app.flow-at * flow.widest;
+            x1: flow.w - flow.right-w;
+            y1: flow.right-y + i * (flow.app-h + flow.gap) + flow.app-h / 2;
+            thick: app.live ? app.flow * flow.widest : 0px;
+            broken: !app.on && !app.live;
+            tint: app.live ? Th.ink : Th.edge;
+        }
+
+        // ---- left: connections ---- //
+        for link[i] in Ui.links : LinkCard {
+            x: 0;
+            y: flow.left-y + i * (flow.card-h + flow.gap);
+            width: flow.left-w;
+            height: flow.card-h;
+            link: link;
+            slot: i;
+            clicked => { Ui.page = 2; }
+        }
+
+        // ---- middle: where they merge ---- //
+        Rectangle {
+            x: flow.hub-x - self.width / 2;
+            y: flow.hub-y - self.height / 2;
+            width: flow.hub-d;
+            height: self.width;
+            border-radius: self.width / 2;
+            background: Th.card;
+            border-width: Ui.power-on ? 5px : 1.6px;
+            border-color: Ui.power-on ? Th.ink : Th.edge;
+            VerticalLayout {
+                alignment: center;
+                if Ui.power-on : T { text: Ui.speed-num; font-size: flow.hub-d * 0.29; font-weight: 600; horizontal-alignment: center; }
+                if Ui.power-on : T { text: Ui.speed-unit; font-size: 15px; font-weight: 500; color: Th.muted; horizontal-alignment: center; }
+                if !Ui.power-on : T { text: "Off"; font-size: 30px; font-weight: 600; color: Th.muted; horizontal-alignment: center; }
+            }
+        }
+        VerticalLayout {
+            x: flow.hub-x - self.width / 2;
+            y: flow.hub-y + flow.hub-d / 2 + 16px;
+            width: flow.w - flow.left-w - flow.right-w - 28px;
+            spacing: 10px;
+            alignment: start;
+            HorizontalLayout {
+                alignment: center;
+                Btn {
+                    text: Ui.power-busy ? (Ui.power-on ? "Turning off…" : "Turning on…") : Ui.power-on ? "Turn off" : "Turn on";
+                    icon: Icons.power;
+                    primary: !Ui.power-on;
+                    enabled: !Ui.power-busy;
+                    clicked => { Ui.power-clicked(); }
+                }
+            }
+            Wrap { text: Ui.state-text; color: Ui.unreachable ? Th.bad : Th.muted; horizontal-alignment: center; }
+        }
+
+        // ---- right: apps ---- //
+        for app[i] in Ui.apps : AppCard {
+            x: flow.w - flow.right-w;
+            y: flow.right-y + i * (flow.app-h + flow.gap);
+            width: flow.right-w;
+            height: flow.app-h;
+            app: app;
+            setup => { Ui.app-setup(app.key); }
+            toggled(on) => { Ui.app-toggled(app.key, on); }
+        }
+        if Ui.apps.length > 0 : HorizontalLayout {
+            x: flow.w - flow.right-w;
+            y: flow.right-y + flow.apps-h + flow.gap;
+            width: flow.right-w;
+            height: 36px;
+            alignment: start;
+            Btn { text: "Add an app"; icon: Icons.plus; quiet: true; clicked => { Ui.open-more-apps(); } }
+        }
+        if Ui.apps.length == 0 : Card {
+            x: flow.w - flow.right-w;
+            y: flow.right-y;
+            width: flow.right-w;
+            height: 124px;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+                alignment: center;
+                Wrap { text: "Add the download apps you want to use both connections."; color: Th.ink; font-size: 14px; }
+                HorizontalLayout {
+                    alignment: start;
+                    Btn { text: "Add an app"; icon: Icons.plus; primary: true; clicked => { Ui.open-more-apps(); } }
+                }
+            }
+        }
+    }
+
+    // ---- the last 90 seconds ---- //
+    VerticalLayout {
+        padding-top: 14px;
+        Card {
+            VerticalLayout {
+                padding: 16px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 10px;
+                HorizontalLayout {
+                    spacing: 16px;
+                    T { text: "Last 90 seconds"; font-weight: 600; horizontal-stretch: 1; }
+                    if look.has-hover && Ui.chart.length > 0 : T {
+                        text: Ui.chart-readout(clamp(look.mouse-x / max(1px, look.width), 0, 1), Ui.tick);
+                        font-size: 13px;
+                    }
+                    if !(look.has-hover && Ui.chart.length > 0) : HorizontalLayout {
+                        spacing: 16px;
+                        horizontal-stretch: 0;
+                        for link[i] in Ui.links : HorizontalLayout {
+                            spacing: 6px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle { width: 10px; height: 10px; border-radius: 2px; background: Th.link(i); }
+                            }
+                            T { text: link.name; font-size: 13px; color: Th.muted; horizontal-stretch: 0; }
+                        }
+                    }
+                }
+                Rectangle {
+                    height: 104px;
+                    plot := Rectangle {
+                        x: 0;
+                        y: 6px;
+                        width: parent.width - 66px;
+                        height: 92px;
+                        init => { Ui.chart-w = self.width; Ui.chart-h = self.height; Ui.chart-resized(); }
+                        changed width => { Ui.chart-w = self.width; Ui.chart-h = self.height; Ui.chart-resized(); }
+                        for k in 3 : Rectangle {
+                            x: 0;
+                            y: k * (parent.height - 1px) / 2;
+                            height: 1px;
+                            background: Th.line;
+                        }
+                        for s in Ui.chart : Rectangle {
+                            Path {
+                                width: plot.width;
+                                height: plot.height;
+                                viewbox-width: plot.width / 1px;
+                                viewbox-height: plot.height / 1px;
+                                commands: s.area;
+                                fill: Th.link(s.slot).with-alpha(Th.dark ? 0.32 : 0.22);
+                                stroke-width: 0;
+                            }
+                            Path {
+                                x: -1px;     // room for the line's own width (see Lane)
+                                y: -1px;
+                                width: plot.width + 2px;
+                                height: plot.height + 2px;
+                                viewbox-width: plot.width / 1px;
+                                viewbox-height: plot.height / 1px;
+                                commands: s.line;
+                                stroke: Th.link(s.slot);
+                                stroke-width: 2px;
+                                stroke-line-join: round;
+                            }
+                        }
+                        if look.has-hover && Ui.chart.length > 0 : Rectangle {
+                            x: clamp(look.mouse-x, 0px, plot.width - 1px);
+                            width: 1px;
+                            background: Th.ink;
+                        }
+                        look := TouchArea { }
+                    }
+                    for label[k] in Ui.chart-labels : T {
+                        x: plot.width + 10px;
+                        y: plot.y + k * (plot.height - 1px) / 2 - 8px;
+                        height: 16px;
+                        text: label;
+                        font-size: 12.5px;
+                        color: Th.faint;
+                    }
+                }
+            }
+        }
+    }
+}

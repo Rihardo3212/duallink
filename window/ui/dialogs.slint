@@ -1,0 +1,229 @@
+// What opens on top of the pages: set-up guides, the list of apps to add, removing an app, and updating.
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { Ui, Step } from "state.slint";
+import { Th, T, Wrap, Divider, Btn, Badge, Meter, Code, Icon, Icons, ToggleRow, Field, NoteBox } from "widgets.slint";
+
+component StepView inherits HorizontalLayout {
+    in property <Step> step;
+    in property <int> number;
+    callback action();
+    spacing: 14px;
+    padding-bottom: 20px;
+    VerticalLayout {
+        alignment: start;
+        Rectangle {
+            width: 28px;
+            height: 28px;
+            border-radius: 14px;
+            background: root.step.done ? Th.good : Th.ink;
+            if !root.step.done : Text {
+                text: root.number;
+                color: Th.ink-inverse;
+                font-size: 14px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            if root.step.done : Icon { commands: Icons.check; tint: Th.ink-inverse; size: 15px; line: 3px; }
+        }
+    }
+    VerticalLayout {
+        spacing: 6px;
+        padding-top: 4px;
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            T { text: root.step.title; font-size: 15px; font-weight: 600; }
+            if root.step.note != "" : T { text: root.step.note; color: Th.faint; }
+        }
+        if root.step.where != "" : Wrap { text: root.step.where; }
+        for b in root.step.bullets : HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            VerticalLayout {
+                padding-top: b.codes.length > 0 ? 10px : 7px;
+                alignment: start;
+                Rectangle { width: 4px; height: 4px; border-radius: 2px; background: Th.edge; }
+            }
+            if b.codes.length == 0 : Wrap { text: b.text; color: Th.ink; max-width: 520px; }
+            if b.codes.length > 0 : T { text: b.text; font-size: 13.5px; }
+            for c in b.codes : HorizontalLayout {
+                spacing: 4px;
+                Code { text: c; }
+                Btn { text: "Copy"; small: true; quiet: true; height: 24px; clicked => { Ui.copy(c); } }
+            }
+            if b.tail != "" : T { text: b.tail; color: Th.muted; font-size: 13.5px; }
+        }
+        if root.step.test : HorizontalLayout {
+            spacing: 12px;
+            padding-top: 4px;
+            VerticalLayout {
+                alignment: start;
+                Btn { text: "Test connection"; enabled: !Ui.test-busy; clicked => { Ui.test-qbt(); } }
+            }
+            Wrap { text: Ui.test-result; color: Th.tone(Ui.test-tone); vertical-alignment: center; }
+        }
+        if root.step.action != "" : HorizontalLayout {
+            alignment: start;
+            padding-top: 4px;
+            Btn { text: root.step.action; clicked => { root.action(); } }
+        }
+    }
+}
+
+component Guide inherits VerticalLayout {
+    for step[i] in Ui.steps : StepView {
+        step: step;
+        number: i + 1;
+        action => { Ui.step-action(i); }
+    }
+    if Ui.guide-qbt : Rectangle {
+        border-radius: 8px;
+        background: Th.inset;
+        VerticalLayout {
+            head := Rectangle {
+                height: 42px;
+                accessible-role: button;
+                accessible-label: "Using a different port, or a Web UI password?";
+                accessible-action-default => { Ui.qbt-more = !Ui.qbt-more; }
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    T { text: "Using a different port, or a Web UI password?"; font-weight: 500; horizontal-stretch: 1; }
+                    VerticalLayout {
+                        alignment: center;
+                        Icon { commands: Ui.qbt-more ? Icons.up : Icons.down; size: 14px; tint: Th.muted; line: 2.6px; }
+                    }
+                }
+                TouchArea { mouse-cursor: pointer; clicked => { Ui.qbt-more = !Ui.qbt-more; } }
+            }
+            if Ui.qbt-more : VerticalLayout {
+                padding: 14px;
+                padding-top: 4px;
+                spacing: 12px;
+                Field {
+                    label: "Web UI address";
+                    LineEdit { text <=> Ui.qbt-url; edited(t) => { Ui.setting-text("qbt_url", t); } }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    Field {
+                        label: "Username";
+                        LineEdit { text <=> Ui.qbt-user; edited(t) => { Ui.setting-text("qbt_user", t); } }
+                    }
+                    Field {
+                        label: "Password";
+                        LineEdit { text <=> Ui.qbt-pass; input-type: password; edited(t) => { Ui.setting-text("qbt_pass", t); } }
+                    }
+                }
+                Wrap { text: "Only needed if you don't tick \"Bypass authentication for clients on localhost\"."; }
+                ToggleRow {
+                    title: "Reconnect running torrents when switching";
+                    description: "So existing peers move over immediately";
+                    checked: Ui.qbt-reconnect;
+                    toggled(on) => { Ui.setting-bool("reconnect", on); }
+                }
+            }
+        }
+    }
+    VerticalLayout {
+        padding-top: 8px;
+        spacing: 6px;
+        if Ui.guide-tip != "" : Wrap { text: Ui.guide-tip; }
+        if Ui.guide-foot != "" : Wrap { text: Ui.guide-foot; }
+    }
+}
+
+component MoreApps inherits VerticalLayout {
+    for a[i] in Ui.more-apps : VerticalLayout {
+        if i > 0 : Divider { }
+        HorizontalLayout {
+            padding-top: 11px;
+            padding-bottom: 11px;
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                Badge { text: a.badge; tint: a.color; }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                T { text: a.name; font-size: 14.5px; font-weight: 600; }
+                T { text: a.desc; font-size: 13px; color: Th.muted; }
+            }
+            VerticalLayout {
+                alignment: center;
+                Btn { text: a.added ? "Show steps" : "Add"; small: true; primary: !a.added; clicked => { Ui.more-clicked(a.key); } }
+            }
+        }
+    }
+}
+
+component Question inherits VerticalLayout {
+    spacing: 12px;
+    Wrap { text: Ui.body-text; color: Th.ink; font-size: 14.5px; }
+    if Ui.notes-text != "" : Rectangle {
+        background: Th.inset;
+        border-radius: 8px;
+        VerticalLayout {
+            padding: 14px;
+            Wrap { text: Ui.notes-text; color: Th.ink; }
+        }
+    }
+    Wrap { text: Ui.body-tip; }
+    if Ui.progress-shown && !Ui.progress-bad : VerticalLayout {
+        spacing: 8px;
+        Meter { height: 6px; value: Ui.progress; }
+        Wrap { text: Ui.progress-text; }
+    }
+    if Ui.progress-shown && Ui.progress-bad : NoteBox { kind: "warn"; text: Ui.progress-text; }
+}
+
+export component Dialogs inherits Rectangle {
+    visible: Ui.dialog != "";
+    background: Th.scrim;
+    TouchArea { }
+    card := Rectangle {
+        width: min(root.width - 48px, 640px);
+        height: min(root.height - 48px, end.y + 8px + head.preferred-height + foot.preferred-height);
+        background: Th.card;
+        border-radius: 12px;
+        VerticalLayout {
+            head := VerticalLayout {
+                padding: 24px;
+                padding-bottom: 16px;
+                T { text: Ui.dialog-title; font-size: 22px; font-weight: 600; }
+            }
+            scroll := ScrollView {
+                property <int> to-end: Ui.dialog-to-end;
+                property <string> shown: Ui.dialog-title;
+                changed to-end => { self.content-y = min(0px, self.visible-height - self.content-height); }
+                changed shown => { self.content-y = 0; }
+                content-width: card.width;
+                content-height: end.y + 8px;
+                VerticalLayout {
+                    y: 0;
+                    height: 20000px;
+                    width: card.width;
+                    padding-left: 24px;
+                    padding-right: 24px;
+                    alignment: start;
+                    if Ui.dialog == "guide" : Guide { }
+                    if Ui.dialog == "more" : MoreApps { }
+                    if Ui.dialog == "remove" || Ui.dialog == "update" : Question { }
+                    end := Rectangle { height: 0px; }
+                }
+            }
+            foot := HorizontalLayout {
+                padding: 24px;
+                padding-top: 16px;
+                spacing: 8px;
+                if Ui.dialog-removable : Btn { text: "Remove app"; quiet: true; clicked => { Ui.dialog-remove-clicked(); } }
+                Rectangle { horizontal-stretch: 1; }
+                if Ui.dialog-secondary != "" : Btn { text: Ui.dialog-secondary; quiet: true; clicked => { Ui.dialog-secondary-clicked(); } }
+                Btn { text: Ui.dialog-close; primary: Ui.dialog-primary == ""; clicked => { Ui.dialog-closed(); } }
+                if Ui.dialog-primary != "" : Btn { text: Ui.dialog-primary; primary: true; enabled: Ui.dialog-primary-enabled; clicked => { Ui.dialog-primary-clicked(); } }
+            }
+        }
+    }
+}

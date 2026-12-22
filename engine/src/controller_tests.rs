@@ -494,3 +494,142 @@ fn turns_on_at_start_when_asked_or_after_an_update() {
     r.ctl.startup();
     assert!(r.ctl.running());
 }
+
+#[test]
+fn one_bad_setting_does_not_cost_the_others() {
+    let path = std::env::temp_dir().join(format!("duallink-bad-{}.json", std::process::id()));
+    std::fs::write(&path, "\u{feff}{\"eth_name\": \"LAN\", \"port\": \"many\", \"quota_mb\": 250, \"from_the_future\": 1}").unwrap();
+    let cfg = load_cfg(&path);
+    assert_eq!((cfg.eth_name.as_str(), cfg.port, cfg.quota_mb), ("LAN", 1080, 250.0));
+    // half a file: nothing to save from it, but it is kept
+    std::fs::write(&path, "{\"eth_name\": \"LA").unwrap();
+    assert_eq!(load_cfg(&path), Cfg::default());
+    let kept = path.with_extension("json.bad");
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "{\"eth_name\": \"LA");
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&kept);
+}
+
+#[test]
+fn saving_from_many_places_at_once_keeps_the_file_whole() {
+    let r = rig(chosen(), vec![]);
+    let threads: Vec<_> = (0..8)
+        .map(|i| {
+            let c = r.ctl.clone();
+            std::thread::spawn(move || {
+                for k in 0..10 {
+                    c.cfg().learned.insert(format!("{i}-{k}"), Learned { per_conn: 1.0, ts: 1.0 });
+                    c.save();
+                    assert_eq!(load_cfg(&c.cfg_path_for_test()).eth_name, "Ethernet");
+                }
+            })
+        })
+        .collect();
+    threads.into_iter().for_each(|t| t.join().unwrap());
+    assert_eq!(load_cfg(&r.path).learned.len(), 80, "the newest settings are what's on disk");
+}
+
+#[test]
+fn qbittorrent_started_later_is_still_set_up_and_put_back() {
+    let mut cfg = chosen();
+    cfg["qbt_auto"] = json!(true);
+    cfg["qbt_url"] = json!("http://127.0.0.1:1"); // not running yet
+    let r = rig(cfg, vec![eth(), phone()]);
+    let c = &r.ctl;
+    c.power_on();
+    c.qbt_catch_up();
+    assert_eq!(c.status()["qbt"]["state"], "unreachable");
+    let (url, log) = crate::qbt::tests::fake_qbt(false);
+    c.cfg().qbt_url = url.clone(); // now it runs
+    c.qbt_catch_up();
+    assert_eq!(c.status()["qbt"]["state"], "connected");
+
+    // closed when DualLink turns off: its settings are put back once it's there again
+    c.cfg().qbt_url = "http://127.0.0.1:1".into();
+    c.power_off();
+    assert_eq!(c.status()["qbt"]["restore_pending"], true);
+    c.cfg().qbt_url = url;
+    c.qbt_catch_up();
+    assert_eq!(c.status()["qbt"]["restore_pending"], false);
+    let sets = log.lock_ok().iter().filter(|l| l.contains("setPreferences")).count();
+    assert_eq!(sets, 2);
+    c.qbt_catch_up();
+    assert_eq!(log.lock_ok().iter().filter(|l| l.contains("setPreferences")).count(), 2, "nothing left to do");
+}
+
+#[test]
+fn a_wrong_qbittorrent_password_is_not_tried_over_and_over() {
+    let (url, log) = crate::qbt::tests::fake_qbt(true);
+    let r = rig(json!({"qbt_url": url, "qbt_user": "admin", "qbt_pass": "old"}), vec![]);
+    r.ctl.cfg().qbt_saved = json!({"proxy_port": 4321}).as_object().cloned();
+    for _ in 0..4 {
+        r.ctl.qbt_catch_up();
+    }
+    assert_eq!(log.lock_ok().iter().filter(|l| l.contains("auth/login")).count(), 1);
+    r.ctl.update_settings(&json!({"qbt_pass": "secret"})).unwrap();
+    r.ctl.qbt_catch_up();
+    assert!(r.ctl.cfg().qbt_saved.is_none(), "the right password was entered: done");
+}
+
+#[test]
+fn a_busy_port_recovers_by_itself() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut cfg = chosen();
+    cfg["port"] = json!(taken.local_addr().unwrap().port());
+    cfg["fdm"] = json!(true);
+    let r = rig(cfg, vec![eth(), phone()]);
+    assert!(r.ctl.status()["standby_error"].is_string());
+    drop(taken);
+    r.ctl.ensure_standby();
+    assert!(r.ctl.proxy.is_up());
+    assert_eq!(r.ctl.status()["standby_error"], Value::Null);
+}
+
+#[test]
+fn nothing_turns_on_again_while_quitting() {
+    let mut cfg = chosen();
+    cfg["fdm"] = json!(true);
+    let r = rig(cfg, vec![eth(), phone()]);
+    r.ctl.shutdown();
+    r.ctl.ensure_standby();
+    assert_eq!(r.ctl.power_on()["ok"], false);
+    assert!(!r.ctl.proxy.is_up());
+}
+
+#[test]
+fn shows_what_is_plugged_in_while_off() {
+    let r = rig(chosen(), vec![eth()]);
+    r.ctl.adapters();
+    let s = r.ctl.status();
+    assert_eq!((&s["links"][0]["present"], &s["links"][0]["ip"]), (&json!(true), &json!("127.0.0.1")));
+    assert_eq!(s["links"][1]["present"], false);
+    r.adapters.lock_ok().push(phone());
+    r.ctl.check_auto_on();
+    assert_eq!(r.ctl.status()["links"][1]["present"], true);
+}
+
+/// Off means the phone isn't used any more, also by apps that stay connected through DualLink.
+#[test]
+fn turning_off_ends_what_runs_over_the_hotspot() {
+    let mut cfg = chosen();
+    cfg["fdm"] = json!(true);
+    let r = rig(cfg, vec![eth(), phone()]);
+    r.ctl.power_on();
+    let server = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let mut request = vec![5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1];
+    request.extend_from_slice(&server.local_addr().unwrap().port().to_be_bytes());
+    let open: Vec<_> = (0..4)
+        .map(|_| {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", r.ctl.proxy.port())).unwrap();
+            std::io::Write::write_all(&mut s, &request).unwrap();
+            std::io::Read::read_exact(&mut s, &mut [0u8; 12]).unwrap();
+            s
+        })
+        .collect();
+    let active = |i: usize| r.ctl.proxy.links()[i].active.load(Relaxed);
+    assert_eq!((active(0), active(1)), (2, 2));
+    r.ctl.power_off();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!((active(0), active(1)), (2, 0), "Ethernet's carry on, the hotspot's are closed");
+    drop(open);
+}

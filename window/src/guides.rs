@@ -150,5 +150,5 @@ pub fn manual(key: &str, port: &str, autostart: bool) -> Guide {
         action: if autostart { "" } else { AUTOSTART_ACTION },
         ..Default::default()
     });
-    Guide { steps, tip, foot: "Use Traffic check during a download to confirm." }
+    Guide { steps, tip, foot: "To confirm it works, start a download and check the traffic under Tests." }
 }

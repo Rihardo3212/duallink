@@ -4,13 +4,14 @@
 use crate::diag::{self, Counts, Snapshot};
 use crate::net::{in_phone_range, Adapter};
 use crate::proxy::{Link, Proxy, UNKNOWN_AFTER};
-use crate::qbt::QbtWebUi;
+use crate::qbt::{Kind, QbtWebUi};
 use crate::updates::{self, Update};
 use crate::{autostart, speedtest};
 use duallink_common::{fmt_rate, now_ts, LockExt, VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
@@ -207,8 +208,38 @@ impl Cfg {
     }
 }
 
+/// Read config.json. One bad value only costs that setting, not all of them; a file that can't be read at
+/// all is kept next to it as config.json.bad.
 pub fn load_cfg(path: &Path) -> Cfg {
-    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    let Ok(text) = std::fs::read_to_string(path) else { return Cfg::default() };
+    let Ok(Value::Object(file)) = serde_json::from_str(text.trim_start_matches('\u{feff}')) else {
+        let _ = std::fs::copy(path, path.with_extension("json.bad"));
+        return Cfg::default();
+    };
+    if let Ok(cfg) = serde_json::from_value(Value::Object(file.clone())) {
+        return cfg;
+    }
+    let mut good = serde_json::to_value(Cfg::default()).unwrap_or_else(|_| json!({}));
+    for (k, v) in file {
+        let before = std::mem::replace(&mut good[k.as_str()], v);
+        if serde_json::from_value::<Cfg>(good.clone()).is_err() {
+            good[k.as_str()] = before;
+        }
+    }
+    serde_json::from_value(good).unwrap_or_default()
+}
+
+/// Write config.json by replacing it in one go: a crash or power cut half-way can't leave half a file.
+fn write_cfg(path: &Path, cfg: &Cfg) {
+    let Ok(text) = serde_json::to_string_pretty(cfg) else { return };
+    let tmp = path.with_extension("json.tmp");
+    let replaced = std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|_| f.sync_all()))
+        .and_then(|_| std::fs::rename(&tmp, path));
+    if replaced.is_err() {
+        let _ = std::fs::write(path, text); // e.g. a virus scanner is holding the file
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 /// What the rest of the app wants to hear from the controller.
@@ -267,12 +298,17 @@ impl UpdateState {
 struct State {
     qbt_state: &'static str,
     qbt_message: String,
+    /// qBittorrent refused our login when we wanted to put its settings back: don't keep trying (it locks
+    /// people out after a few wrong passwords).
+    qbt_refused: bool,
     hist: Vec<VecDeque<f64>>,
     speed: Vec<f64>,
     last: Vec<(u64, Instant)>,
     quota_warned: bool,
     app_live: Value,
     seen_saved: Option<Instant>,
+    /// What was plugged in at the last look (adapter -> address), to show while off.
+    found: HashMap<String, std::net::Ipv4Addr>,
     /// For "turn on when the hotspot connects".
     hot_present: Option<bool>,
     last_learn: Instant,
@@ -316,6 +352,10 @@ pub struct Controller {
     power: Mutex<()>,
     /// One qBittorrent set-up or restore at a time.
     qbt_lock: Mutex<()>,
+    /// One write of config.json at a time.
+    saving: Mutex<()>,
+    /// DualLink is quitting: nothing may turn on again.
+    closing: AtomicBool,
     st: Mutex<State>,
     hooks: RwLock<Arc<dyn Hooks>>,
     deps: Deps,
@@ -335,15 +375,19 @@ impl Controller {
             running: AtomicBool::new(false),
             power: Mutex::new(()),
             qbt_lock: Mutex::new(()),
+            saving: Mutex::new(()),
+            closing: AtomicBool::new(false),
             st: Mutex::new(State {
                 qbt_state: "off",
                 qbt_message: String::new(),
+                qbt_refused: false,
                 hist: Vec::new(),
                 speed: Vec::new(),
                 last: Vec::new(),
                 quota_warned: false,
                 app_live: json!({}),
                 seen_saved: None,
+                found: HashMap::new(),
                 hot_present: None,
                 last_learn: now,
                 update: None,
@@ -362,7 +406,7 @@ impl Controller {
         if leftover {
             // DualLink was not shut down cleanly last time
             let c = ctl.clone();
-            std::thread::spawn(move || c.restore_leftover());
+            std::thread::spawn(move || c.qbt_catch_up()); // (and again every few seconds: see start_loops)
         }
         ctl
     }
@@ -385,9 +429,15 @@ impl Controller {
                 c.check_adapters();
             } else if c.cfg().auto_on_hotspot {
                 c.check_auto_on();
+            } else {
+                c.scan(); // the window shows what's connected
             }
         });
         every(self, Duration::from_secs(5), |c| c.check_apps());
+        every(self, Duration::from_secs(10), |c| {
+            c.qbt_catch_up();
+            c.ensure_standby(); // the proxy port may have been busy earlier
+        });
     }
 
     pub fn set_hooks(&self, hooks: Arc<dyn Hooks>) {
@@ -410,14 +460,20 @@ impl Controller {
         self.st.lock_ok()
     }
 
+    #[cfg(test)]
+    pub fn cfg_path_for_test(&self) -> PathBuf {
+        self.cfg_path.clone()
+    }
+
     pub fn running(&self) -> bool {
         self.running.load(Relaxed)
     }
 
     // ---- settings -------------------------------------------------------------------------- //
     pub fn save(&self) {
-        let text = serde_json::to_string_pretty(&*self.cfg()).unwrap_or_default();
-        let _ = std::fs::write(&self.cfg_path, text);
+        let _one = self.saving.lock_ok(); // taken before the settings are copied, so the newest always wins
+        let cfg = self.cfg().clone();
+        write_cfg(&self.cfg_path, &cfg);
     }
 
     /// The settings the window shows and changes.
@@ -499,6 +555,9 @@ impl Controller {
         self.save();
         self.apply_live_settings();
         let has = |k: &str| new.contains_key(k);
+        if ["qbt_url", "qbt_user", "qbt_pass"].iter().any(|k| has(k)) {
+            self.st().qbt_refused = false;
+        }
         if has("port") || MANUAL_APPS.iter().any(|k| has(k)) {
             self.ensure_standby();
         }
@@ -566,7 +625,9 @@ impl Controller {
 
     // ---- adapters -------------------------------------------------------------------------- //
     fn scan(&self) -> Vec<Adapter> {
-        (self.deps.scan)()
+        let items = (self.deps.scan)();
+        self.st().found = items.iter().map(|a| (a.name.clone(), a.ip)).collect();
+        items
     }
 
     /// Adapters for the Settings list. Fills in sensible defaults on first run.
@@ -619,18 +680,29 @@ impl Controller {
         }
     }
 
-    fn restore_leftover(&self) {
-        for _ in 0..30 {
-            // qBittorrent may start after us: keep trying for a minute
-            let cfg = self.cfg().clone();
-            let Some(saved) = cfg.qbt_saved.as_ref().filter(|_| !self.running()) else { return };
-            if cfg.qbt().restore(saved).is_ok() {
-                self.cfg().qbt_saved = None;
-                self.save();
-                return;
-            }
-            std::thread::sleep(Duration::from_secs(2));
+    /// qBittorrent isn't always running when DualLink wants to talk to it. Catch up once it is: set it up if
+    /// DualLink is on, or give it its own settings back if that couldn't be done earlier.
+    pub fn qbt_catch_up(&self) {
+        let (on, saved) = {
+            let cfg = self.cfg();
+            (cfg.qbt_auto, cfg.qbt_saved.is_some())
+        };
+        let (missed, refused) = {
+            let st = self.st();
+            (st.qbt_state == "unreachable", st.qbt_refused)
+        };
+        if !(on && self.running() && missed || saved && !refused && !(on && self.running())) {
+            return;
         }
+        {
+            let _one = self.qbt_lock.lock_ok();
+            if self.running() && self.cfg().qbt_auto {
+                self.qbt_apply();
+            } else {
+                self.qbt_restore();
+            }
+        }
+        self.hooks().changed();
     }
 
     fn set_qbt_state(&self, state: &'static str, message: &str) {
@@ -665,8 +737,9 @@ impl Controller {
         let cfg = self.cfg().clone();
         let Some(saved) = &cfg.qbt_saved else { return };
         let mut q = cfg.qbt();
-        if q.restore(saved).is_err() {
-            return; // will be retried at next start
+        if let Err(e) = q.restore(saved) {
+            self.st().qbt_refused = e.kind == Kind::Auth;
+            return; // tried again once qBittorrent runs (qbt_catch_up)
         }
         self.cfg().qbt_saved = None;
         self.save();
@@ -711,6 +784,9 @@ impl Controller {
             if self.running() {
                 return ok();
             }
+            if self.closing.load(Relaxed) {
+                return refused("DualLink is closing.");
+            }
             let cfg = self.cfg().clone();
             if cfg.eth_name.is_empty() || cfg.hot_name.is_empty() {
                 return refused("Pick both an Ethernet and a hotspot connection in Settings.");
@@ -747,6 +823,7 @@ impl Controller {
             {
                 let mut st = self.st();
                 st.quota_warned = false;
+                st.qbt_refused = false;
                 let now = Instant::now();
                 st.last.iter_mut().for_each(|l| *l = (0, now));
             }
@@ -760,13 +837,16 @@ impl Controller {
             }
             self.proxy.passthrough.store(false, Relaxed);
             self.running.store(true, Relaxed);
+            self.st().standby_error = None;
         }
         if let Some(note) = &note {
             self.notify("DualLink is on", note);
         }
         {
             let _one = self.qbt_lock.lock_ok();
-            if self.cfg().qbt_auto {
+            if !self.running() {
+                // turned off again meanwhile: power_off has dealt with qBittorrent
+            } else if self.cfg().qbt_auto {
                 self.qbt_apply();
             } else {
                 self.set_qbt_state("disabled", "");
@@ -794,6 +874,9 @@ impl Controller {
         }
         if self.cfg().manual_apps_on() {
             self.proxy.passthrough.store(true, Relaxed); // apps set up by hand keep working over the normal route
+            for link in self.proxy.links().iter().skip(1) {
+                self.proxy.close_link(link); // off means off: what still runs over the phone moves to that route too
+            }
         } else {
             self.proxy.stop();
         }
@@ -805,7 +888,7 @@ impl Controller {
     /// While off: keep the proxy up in pass-through mode if an app is set up by hand, otherwise keep it down.
     pub fn ensure_standby(&self) {
         let _one = self.power.lock_ok();
-        if self.running() {
+        if self.running() || self.closing.load(Relaxed) {
             return;
         }
         let (want, port) = {
@@ -815,11 +898,13 @@ impl Controller {
         if self.proxy.is_up() && (!want || self.proxy.port() != port) {
             self.proxy.stop();
         }
+        let mut error = None;
         if want && !self.proxy.is_up() {
             self.proxy.passthrough.store(true, Relaxed);
-            let result = self.proxy.start(port);
-            self.st().standby_error = result.err();
+            // no waiting for a busy port: this is tried again every few seconds
+            error = self.proxy.start_within(port, Duration::ZERO).err();
         }
+        self.st().standby_error = error;
     }
 
     /// Called once when the app starts: "turn on when DualLink starts", or back on after an update.
@@ -840,6 +925,7 @@ impl Controller {
     }
 
     pub fn shutdown(&self) {
+        self.closing.store(true, Relaxed);
         self.power_off();
         self.proxy.stop(); // quitting the app: nothing left to pass through
     }
@@ -1070,17 +1156,20 @@ impl Controller {
         json!({"ok": true, "update": update})
     }
 
-    /// Check a little after starting, then twice a day.
+    /// Check a little after starting, then twice a day. When GitHub can't be reached (no internet yet right
+    /// after Windows starts), try again soon instead of half a day later.
     pub fn start_update_checks(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         std::thread::spawn(move || {
+            let mut checked: Option<Instant> = None;
             std::thread::sleep(Duration::from_secs(10));
             while let Some(c) = weak.upgrade() {
-                if c.cfg().check_updates {
-                    c.check_updates_now();
+                let due = checked.is_none_or(|t| t.elapsed() > Duration::from_secs(12 * 3600));
+                if due && c.cfg().check_updates && c.check_updates_now()["ok"] == true {
+                    checked = Some(Instant::now());
                 }
                 drop(c);
-                std::thread::sleep(Duration::from_secs(12 * 3600));
+                std::thread::sleep(Duration::from_secs(15 * 60));
             }
         });
     }
@@ -1191,6 +1280,7 @@ impl Controller {
                 let c = l.ctl();
                 (c.ip, c.weight)
             };
+            let ip = if running { ip } else { st.found.get(&names[i]).copied() };
             let kind = match i {
                 0 => "eth",
                 1 => "hot",
@@ -1200,8 +1290,9 @@ impl Controller {
             out.push(json!({
                 "name": labels[i], "adapter": names[i], "kind": kind,
                 "ip": ip.map(|ip| ip.to_string()).unwrap_or_default(),
-                "present": ip.is_some() || !running,
+                "present": ip.is_some(),
                 "connections": l.active.load(Relaxed).max(0), "failures": l.failures.load(Relaxed),
+                "used": l.used(),
                 "share": share, "speed": st.speed[i],
                 "down": l.down.load(Relaxed), "up": l.up.load(Relaxed),
                 "quota": l.quota.load(Relaxed), "over_quota": l.over_quota(),
@@ -1217,7 +1308,7 @@ impl Controller {
             "seen_apps": cfg.seen_apps,
             "apps": apps,
             "qbt_auto": cfg.qbt_auto,
-            "qbt": {"state": st.qbt_state, "message": st.qbt_message},
+            "qbt": {"state": st.qbt_state, "message": st.qbt_message, "restore_pending": !running && cfg.qbt_saved.is_some()},
             "moved": self.proxy.moved.load(Relaxed),
             "dht": running && self.proxy.udp_assocs.load(Relaxed) > 0,
             "port": if running { self.proxy.port() } else { cfg.port },
@@ -1276,6 +1367,7 @@ impl Controller {
             report.push(json!({
                 "label": label, "adapter": adapter, "windows": windows, "duallink": mine, "other": other,
                 "connections": link.as_ref().map(|l| l.active.load(Relaxed).max(0)).unwrap_or(0),
+                "opened": link.as_ref().map(|l| l.opened.load(Relaxed)).unwrap_or(0),
                 "failures": link.as_ref().map(|l| l.failures.load(Relaxed)).unwrap_or(0),
                 "direct_apps": listed(&apps),
             }));
@@ -1325,7 +1417,7 @@ pub fn cleanup(cfg_path: &Path) {
     let mut cfg = load_cfg(cfg_path);
     if let Some(saved) = cfg.qbt_saved.take() {
         if cfg.qbt().restore(&saved).is_ok() {
-            let _ = std::fs::write(cfg_path, serde_json::to_string_pretty(&cfg).unwrap_or_default());
+            write_cfg(cfg_path, &cfg);
         }
     }
     let _ = autostart::set(false);

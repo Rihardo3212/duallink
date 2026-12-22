@@ -1,7 +1,7 @@
 //! `--screenshots <folder>`: open every screen, save a picture of each, then close. With `--demo` the
 //! pictures show made-up data; without it they show the running DualLink (read-only).
 
-use crate::app::App;
+use crate::app::{App, OVERVIEW, SETTINGS, TESTS};
 use serde_json::json;
 use slint::ComponentHandle;
 use std::cell::RefCell;
@@ -83,49 +83,61 @@ pub fn run(app: &Rc<App>) {
     let mut queue: VecDeque<Shot> = VecDeque::new();
     let mut add = |wait_ms: u64, name: &'static str, then: Action| queue.push_back(Shot { wait_ms, name, then });
 
-    add(2500, "01-main", Box::new(|a| a.ui.set_settings_open(true)));
-    add(800, "02-settings", Box::new(|a| a.ui.invoke_scroll_settings_to_end()));
-    add(600, "03-settings-end", Box::new(|a| a.ui.set_settings_open(false)));
-    // Settings is closed: making the window bigger must not slide it back into view
-    add(600, "", Box::new(|a| a.ui.window().set_size(slint::LogicalSize::new(1100.0, 760.0))));
-    add(60, "03b-resized-settings-closed", Box::new(|a| {
-        a.ui.window().set_size(slint::LogicalSize::new(920.0, 720.0));
+    add(2500, "01-overview", Box::new(|a| a.ui.window().set_size(slint::LogicalSize::new(1280.0, 800.0))));
+    add(700, "01b-overview-large", Box::new(|a| a.ui.window().set_size(slint::LogicalSize::new(760.0, 540.0))));
+    add(700, "01c-overview-small", Box::new(|a| {
+        a.ui.window().set_size(slint::LogicalSize::new(980.0, 660.0));
+        a.g().set_page(SETTINGS);
+    }));
+    add(700, "02-settings", Box::new(|a| a.g().set_page_to_end(1)));
+    add(500, "03-settings-end", Box::new(|a| {
+        a.g().set_page(OVERVIEW);
         a.open_guide("qbt");
     }));
-    add(800, "04-qbittorrent-setup", Box::new(|a| a.ui.set_qbt_more(true)));
-    add(300, "", Box::new(|a| a.ui.invoke_scroll_dialog_to_end())); // taller than the window: must scroll
-    add(600, "04b-qbittorrent-different-port", Box::new(|a| a.open_guide("fdm")));
-    add(800, "05-fdm-setup", Box::new(|a| a.open_more_apps()));
-    add(800, "06-more-apps", Box::new(|a| a.open_speed_test()));
+    add(700, "04-qbittorrent-setup", Box::new(|a| a.g().set_qbt_more(true)));
+    add(300, "", Box::new(|a| a.g().set_dialog_to_end(1))); // taller than the window: must scroll
+    add(500, "04b-qbittorrent-different-port", Box::new(|a| a.open_guide("fdm")));
+    add(700, "05-fdm-setup", Box::new(|a| a.open_more_apps()));
+    add(700, "06-more-apps", Box::new(|a| {
+        a.close_dialog();
+        a.g().set_page(TESTS);
+    }));
+    add(700, "07-tests", Box::new(move |a| {
+        a.run_check();
+        if demo {
+            a.start_speed_test(); // the demo can run a pretend test
+        }
+    }));
+    add(1200, "07a-tests-running", Box::new(|_| {}));
+    add(if demo { 4500 } else { 5500 }, "07b-tests-results", Box::new(|a| a.g().set_page_to_end(2)));
+    add(500, "08-traffic-check", Box::new(move |a| {
+        a.g().set_page(OVERVIEW);
+        if demo {
+            a.check_updates(); // the demo always has an update to show
+        }
+    }));
     if demo {
-        // the demo can run a pretend test: show the result screen too
-        add(800, "07-speed-test", Box::new(|a| a.dialog_primary()));
-        add(1500, "07a-speed-test-running", Box::new(|_| {}));
-        add(4500, "07b-speed-test-result", Box::new(|a| a.open_traffic_check()));
-        add(500, "08a-traffic-check-measuring", Box::new(|_| {}));
-        add(2600, "08-traffic-check", Box::new(|a| a.check_updates())); // the demo always has an update to show
-        add(1200, "09-update", Box::new(|a| {
-            a.close_dialog();
-            a.toast("Copied 127.0.0.1", false);
-        }));
-    } else {
-        add(800, "07-speed-test", Box::new(|a| a.open_traffic_check()));
-        add(5500, "08-traffic-check", Box::new(|a| {
-            a.close_dialog();
-            a.toast("Copied 127.0.0.1", false);
-        }));
+        add(1000, "09-update", Box::new(|a| a.close_dialog()));
     }
-    add(600, "10-toast", Box::new(|a| a.ui.invoke_set_dark(!a.ui.invoke_is_dark())));
-    add(1200, "11-main-other-theme", Box::new(|a| a.ui.set_settings_open(true)));
-    add(800, "12-settings-other-theme", Box::new(|a| a.ui.set_settings_open(false)));
+    add(100, "", Box::new(|a| a.toast("Copied 127.0.0.1", false)));
+    add(500, "10-toast", Box::new(|a| a.ui.invoke_set_dark(!a.ui.invoke_is_dark())));
+    add(1000, "11-overview-other-theme", Box::new(|a| a.g().set_page(SETTINGS)));
+    add(700, "12-settings-other-theme", Box::new(|a| a.g().set_page(TESTS)));
+    add(700, "12b-tests-other-theme", Box::new(|a| a.g().set_page(OVERVIEW)));
     if demo {
         add(300, "", Box::new(|a| a.ask_remove_app("fdm")));
-        add(800, "13-remove-app", Box::new(|a| {
+        add(700, "13-remove-app", Box::new(|a| {
             a.close_dialog();
-            // what a new install looks like: no apps, nothing connected
-            a.save_now(json!({"added_apps": [], "qbt_auto": false, "fdm": false}), |a| a.power_clicked());
+            // more of everything: four connections, every app, and a data limit
+            a.save_now(json!({"extra": ["Wi-Fi", "Ethernet 3"], "quota_mb": 500, "jd": true, "firefox": true, "other": true,
+                              "added_apps": ["qbt", "fdm", "jd", "idm", "firefox", "other"]}), |_| {});
         }));
-        add(2500, "14-no-apps", Box::new(|_| {}));
+        add(2000, "14-four-connections", Box::new(|a| a.power_clicked()));
+        add(2000, "15-off", Box::new(|a| {
+            // what a new install looks like: no apps
+            a.save_now(json!({"added_apps": [], "extra": [], "quota_mb": 0, "qbt_auto": false, "fdm": false, "jd": false, "firefox": false, "other": false}), |_| {});
+        }));
+        add(2000, "16-no-apps", Box::new(|_| {}));
     }
     let log = format!("DualLinkWindow {} - {}\n", duallink_common::VERSION, if demo { "demo data" } else { "the running DualLink" });
     RUN.with(|r| *r.borrow_mut() = Some(Run { app: app.clone(), queue, log, started: Instant::now() }));

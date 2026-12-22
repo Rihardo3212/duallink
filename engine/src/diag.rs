@@ -78,6 +78,7 @@ pub fn proxy_clients(proxy_port: u16, own_pid: u32) -> Counts {
         // only look up names when a new program shows up
         names.extend(net::process_names(&mine));
     }
+    names.retain(|pid, _| mine.contains(pid)); // Windows gives a closed program's number to another one later
     let mut counts = Counts::new();
     for pid in mine {
         *counts.entry(names.get(&pid).cloned().unwrap_or_else(|| format!("PID {pid}"))).or_default() += 1;

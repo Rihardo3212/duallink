@@ -1,0 +1,128 @@
+// The second page: the two questions people ask when a download is slower than they hoped.
+import { Spinner } from "std-widgets.slint";
+import { Ui } from "state.slint";
+import { Th, T, Wrap, Card, Btn, Divider, NoteBox, Meter, Page } from "widgets.slint";
+
+component TestCard inherits Card {
+    in property <string> title;
+    in property <string> about;
+    in property <string> action;
+    in property <bool> busy;
+    callback run();
+    VerticalLayout {
+        padding: 20px;
+        spacing: 16px;
+        HorizontalLayout {
+            spacing: 24px;
+            VerticalLayout {
+                spacing: 3px;
+                T { text: root.title; font-size: 18px; font-weight: 600; }
+                Wrap { text: root.about; }
+            }
+            VerticalLayout {
+                alignment: start;
+                horizontal-stretch: 0;
+                Btn { text: root.action; primary: true; enabled: !root.busy; clicked => { root.run(); } }
+            }
+        }
+        @children
+    }
+}
+
+component Busy inherits HorizontalLayout {
+    in property <string> text;
+    spacing: 10px;
+    alignment: start;
+    Spinner { width: 18px; height: 18px; indeterminate: true; }
+    T { text: root.text; color: Th.muted; }
+}
+
+export component Tests inherits Page {
+    column: 880px;
+    VerticalLayout {
+        spacing: 14px;
+        TestCard {
+            title: "How fast is each connection?";
+            about: "Downloads over each connection on its own, one after the other. Pause big downloads first. Uses a few dozen MB of mobile data.";
+            action: Ui.speed-rows.length > 0 ? "Test again" : "Test speed";
+            busy: Ui.speed-running;
+            run => { Ui.start-speed-test(); }
+            if Ui.speed-running : Busy { text: Ui.speed-status; }
+            if !Ui.speed-running && Ui.speed-rows.length > 0 : VerticalLayout {
+                spacing: 14px;
+                for r in Ui.speed-rows : HorizontalLayout {
+                    spacing: 16px;
+                    T { text: r.label; font-weight: 600; width: 120px; overflow: elide; }
+                    if r.error == "" : VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        Meter { height: 12px; value: r.fraction; tint: Th.link(r.slot); }
+                    }
+                    if r.error == "" : HorizontalLayout {
+                        width: 170px;
+                        spacing: 8px;
+                        alignment: end;
+                        T { text: r.big; font-size: 16px; font-weight: 600; }
+                        T { text: r.small; font-size: 13px; color: Th.muted; }
+                    }
+                    if r.error != "" : Wrap { text: r.error; color: Th.bad; }
+                }
+                Divider { }
+                VerticalLayout {
+                    spacing: 2px;
+                    Wrap { text: Ui.speed-together; color: Th.ink; font-size: 14px; font-weight: 500; }
+                    Wrap { text: "DualLink starts with these results and favours the faster connection. " + Ui.speed-foot; }
+                }
+            }
+        }
+        TestCard {
+            title: "Is everything going through DualLink?";
+            about: "Compares what Windows sees on each connection with what DualLink carries. Start a download first, then run this for three seconds.";
+            action: Ui.check-done ? "Check again" : "Check traffic";
+            busy: Ui.check-busy;
+            run => { Ui.start-traffic-check(); }
+            if Ui.check-busy : Busy { text: "Measuring for 3 seconds. Keep your download running."; }
+            if !Ui.check-busy && Ui.check-notes.length > 0 : VerticalLayout {
+                spacing: 8px;
+                for n in Ui.check-notes : NoteBox { kind: n.kind; text: n.text; }
+            }
+            if !Ui.check-busy && Ui.check-done : VerticalLayout {
+                spacing: 16px;
+                for r in Ui.check-rows : VerticalLayout {
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 16px;
+                        T { text: r.label; font-weight: 600; horizontal-stretch: 1; }
+                        T { text: r.attempts; font-size: 13px; color: Th.muted; }
+                    }
+                    if r.measured : bar := Rectangle {
+                        height: 12px;
+                        border-radius: 6px;
+                        background: Th.line;
+                        clip: true;
+                        Rectangle { x: 0; width: parent.width * r.through-part; background: Th.link(r.slot); }
+                        Rectangle {
+                            x: parent.width * r.through-part + 2px;
+                            width: max(0px, parent.width * r.around-part - 2px);
+                            background: r.bad ? Th.warn : Th.edge;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 16px;
+                        T { text: r.through; font-size: 13px; }
+                        T { text: r.around; font-size: 13px; color: r.bad ? Th.warn : Th.muted; horizontal-stretch: 1; horizontal-alignment: right; }
+                    }
+                    if r.who != "" : Wrap { text: r.who; }
+                }
+                Divider { }
+                VerticalLayout {
+                    spacing: 3px;
+                    T { text: "Programs using DualLink"; font-weight: 600; }
+                    if Ui.check-through.length == 0 : Wrap { text: "None right now."; }
+                    for name in Ui.check-through : Wrap { text: name; }
+                }
+                Wrap { text: Ui.check-foot; color: Th.faint; }
+            }
+        }
+    }
+}

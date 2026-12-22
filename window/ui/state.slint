@@ -1,0 +1,134 @@
+// Everything the window shows and everything the user can do in it. The Rust side (window/src) fills this in
+// and answers the callbacks; the other .slint files only draw it.
+
+// One connection. `flow` and `flow-at` size its lane in the picture: how thick it is, and where its middle
+// is at the merge point (both as a part of the widest possible lane; 0 = the centre).
+export struct LinkItem { name: string, kind: string, sub: string, data: string, num: string, unit: string, state: int, bar: float, flow: float, flow-at: float }
+export struct AppItem { key: string, name: string, badge: string, color: color, status: string, tone: int, on: bool, fix: bool, live: bool, flow: float, flow-at: float }
+export struct Series { line: string, area: string, slot: int }
+export struct Bullet { text: string, codes: [string], tail: string }
+export struct Step { title: string, note: string, where: string, bullets: [Bullet], done: bool, action: string, test: bool }
+export struct MoreApp { key: string, name: string, badge: string, color: color, desc: string, added: bool }
+export struct SpeedRow { label: string, fraction: float, slot: int, big: string, small: string, error: string }
+export struct Note { kind: string, text: string }
+export struct CheckRow { label: string, slot: int, through: string, around: string, through-part: float, around-part: float, attempts: string, who: string, bad: bool, measured: bool }
+
+export global Ui {
+    // 0 overview, 1 tests, 2 settings
+    in-out property <int> page;
+    // counts up when a page (or dialog) should scroll to its end - used for screenshots
+    in-out property <int> page-to-end;
+    in-out property <int> dialog-to-end;
+
+    // ---- overview ------------------------------------------------------------------------- //
+    in property <bool> power-on;
+    in property <bool> power-busy;
+    in property <bool> unreachable;
+    in property <string> state-text;
+    in property <string> speed-num: "0";
+    in property <string> speed-unit: "B/s";
+    in property <[LinkItem]> links;
+    in property <[AppItem]> apps;
+    in property <[Series]> chart;
+    in property <[string]> chart-labels: ["", "", "0"];
+    in-out property <length> chart-w;
+    in-out property <length> chart-h;
+    in property <string> update-label;
+    in property <string> toast-text;
+    in property <bool> toast-error;
+    in property <bool> toast-shown;
+    callback power-clicked();
+    callback chart-resized();
+    // the graph's numbers at a place along it (0..1); `tick` only makes it ask again every second
+    pure callback chart-readout(float, int) -> string;
+    in property <int> tick;
+    callback open-update();
+    callback open-more-apps();
+    callback app-setup(string);
+    callback app-toggled(string, bool);
+
+    // ---- settings ------------------------------------------------------------------------- //
+    in property <[string]> adapter-labels;
+    in-out property <int> eth-index: -1;
+    in-out property <int> hot-index: -1;
+    in property <int> extra-count;
+    in-out property <int> extra0-index: -1;
+    in-out property <int> extra1-index: -1;
+    in property <string> extra-hint;
+    in property <bool> s-auto;
+    in property <bool> s-recycle;
+    in property <bool> s-on-hotspot;
+    in property <bool> s-on-start;
+    in property <bool> s-tray;
+    in property <bool> s-autostart;
+    in property <bool> s-updates;
+    in-out property <string> share-eth;
+    in-out property <string> share-hot;
+    in-out property <string> quota;
+    in-out property <string> port;
+    in property <bool> restart-note;
+    in property <string> version-text: "DualLink";
+    in property <bool> checking-updates;
+    callback setting-bool(string, bool);
+    callback setting-text(string, string);
+    callback adapter-chosen(int, int);
+    callback add-extra();
+    callback remove-extra(int);
+    callback refresh-adapters();
+    callback check-updates();
+
+    // ---- dialogs -------------------------------------------------------------------------- //
+    in property <string> dialog;             // "", guide, more, remove or update
+    in property <string> dialog-title;
+    in property <string> dialog-primary;
+    in property <bool> dialog-primary-enabled: true;
+    in property <string> dialog-secondary;
+    in property <string> dialog-close: "Done";
+    in property <bool> dialog-removable;     // a guide for an app in the list: it can be removed from here
+    callback dialog-primary-clicked();
+    callback dialog-secondary-clicked();
+    callback dialog-remove-clicked();
+    callback dialog-closed();
+    callback copy(string);
+    // guides
+    in property <[Step]> steps;
+    in property <string> guide-tip;
+    in property <string> guide-foot;
+    in property <bool> guide-qbt;
+    in-out property <bool> qbt-more;
+    in property <bool> test-busy;
+    in property <string> test-result;
+    in property <int> test-tone;
+    in-out property <string> qbt-url;
+    in-out property <string> qbt-user;
+    in-out property <string> qbt-pass;
+    in property <bool> qbt-reconnect;
+    callback step-action(int);
+    callback test-qbt();
+    // more apps
+    in property <[MoreApp]> more-apps;
+    callback more-clicked(string);
+    // remove / update
+    in property <string> body-text;
+    in property <string> body-tip;
+    in property <string> notes-text;
+    in property <bool> progress-shown;
+    in property <float> progress;
+    in property <string> progress-text;
+    in property <bool> progress-bad;
+
+    // ---- tests ---------------------------------------------------------------------------- //
+    in property <bool> speed-running;
+    in property <string> speed-status;
+    in property <[SpeedRow]> speed-rows;
+    in property <string> speed-together;
+    in property <string> speed-foot;
+    callback start-speed-test();
+    in property <bool> check-busy;
+    in property <[Note]> check-notes;
+    in property <[string]> check-through;
+    in property <[CheckRow]> check-rows;
+    in property <bool> check-done;
+    in property <string> check-foot;
+    callback start-traffic-check();
+}

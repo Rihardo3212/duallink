@@ -5,7 +5,7 @@
 use crate::engine::Engine;
 use crate::fmt;
 use crate::guides::{self, app as app_info, setting_key, APPS};
-use crate::{AppItem, Bullet, CheckRow, MainWindow, MoreApp, Note, Series, SpeedRow, Step, Tile};
+use crate::{AppItem, Bullet, CheckRow, LinkItem, MainWindow, MoreApp, Note, Series, SpeedRow, Step, Ui};
 use duallink_common::shell;
 use serde_json::{json, Map, Value};
 use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
@@ -28,14 +28,13 @@ thread_local! {
     static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
 }
 
-const LINK_COLORS: [u32; 4] = [0x4d8dff, 0xff9b3d, 0xa78bfa, 0x2dd4bf];
+/// The window's pages.
+pub const OVERVIEW: i32 = 0;
+pub const TESTS: i32 = 1;
+pub const SETTINGS: i32 = 2;
 
 fn rgb(c: u32) -> Color {
     Color::from_rgb_u8((c >> 16) as u8, (c >> 8) as u8, c as u8)
-}
-
-fn link_color(i: usize) -> Color {
-    rgb(LINK_COLORS[i.min(LINK_COLORS.len() - 1)])
 }
 
 // Forgiving access to the engine's JSON: missing or mistyped values give defaults.
@@ -87,7 +86,7 @@ struct State {
     shown_updated: bool,
     /// Counts local setting changes, to spot statuses that were asked for before a change.
     changes: u64,
-    /// Which dialog is open: "", "qbt", "guide", "more", "remove", "update", "speed" or "check".
+    /// Which dialog is open: "", "qbt", "guide", "more", "remove" or "update".
     modal: String,
     /// The app the open guide or "remove" question is about.
     modal_app: String,
@@ -98,7 +97,7 @@ pub struct App {
     pub engine: Arc<dyn Engine>,
     pub opts: Opts,
     st: RefCell<State>,
-    tiles: Rc<VecModel<Tile>>,
+    links: Rc<VecModel<LinkItem>>,
     apps: Rc<VecModel<AppItem>>,
     chart: Rc<VecModel<Series>>,
     steps: Rc<VecModel<Step>>,
@@ -123,7 +122,7 @@ impl App {
             engine,
             opts,
             st: RefCell::new(State::default()),
-            tiles: Rc::new(VecModel::default()),
+            links: Rc::new(VecModel::default()),
             apps: Rc::new(VecModel::default()),
             chart: Rc::new(VecModel::default()),
             steps: Rc::new(VecModel::default()),
@@ -136,14 +135,19 @@ impl App {
         if let Some(dark) = app.opts.dark {
             app.ui.invoke_set_dark(dark);
         }
-        app.ui.set_tiles(app.tiles.clone().into());
-        app.ui.set_apps(app.apps.clone().into());
-        app.ui.set_chart(app.chart.clone().into());
-        app.ui.set_steps(app.steps.clone().into());
-        app.ui.set_speed_rows(app.speed_rows.clone().into());
+        app.g().set_links(app.links.clone().into());
+        app.g().set_apps(app.apps.clone().into());
+        app.g().set_chart(app.chart.clone().into());
+        app.g().set_steps(app.steps.clone().into());
+        app.g().set_speed_rows(app.speed_rows.clone().into());
         app.connect();
         app.init();
         app
+    }
+
+    /// What the .slint files show (window/ui/state.slint).
+    pub fn g(&self) -> Ui<'_> {
+        self.ui.global::<Ui>()
     }
 
     /// Ask the engine for something; `then` runs back on the window's thread with the answer.
@@ -169,16 +173,22 @@ impl App {
 
     // ---- hooking up what the user can click ------------------------------------------------- //
     fn connect(self: &Rc<Self>) {
-        let ui = &self.ui;
+        let ui = self.g();
         ui.on_power_clicked(|| with_app(|a| a.power_clicked()));
         ui.on_chart_resized(|| with_app(|a| a.render_chart()));
-        ui.on_open_speed_test(|| with_app(|a| a.open_speed_test()));
-        ui.on_open_traffic_check(|| with_app(|a| a.open_traffic_check()));
+        ui.on_chart_readout(|at, _| APP.with(|a| a.borrow().as_ref().map(|a| a.chart_readout(at as f64)).unwrap_or_default()).into());
+        ui.on_start_speed_test(|| with_app(|a| a.start_speed_test()));
+        ui.on_start_traffic_check(|| with_app(|a| a.run_check()));
         ui.on_open_update(|| with_app(|a| a.open_update()));
         ui.on_open_more_apps(|| with_app(|a| a.open_more_apps()));
         ui.on_app_setup(|key| with_app(|a| a.open_guide(&key)));
         ui.on_app_toggled(|key, on| with_app(|a| a.set_app(&key, on)));
-        ui.on_app_remove(|key| with_app(|a| a.ask_remove_app(&key)));
+        ui.on_dialog_remove_clicked(|| {
+            with_app(|a| {
+                let key = a.st.borrow().modal_app.clone();
+                a.ask_remove_app(&key);
+            })
+        });
         ui.on_setting_bool(|key, on| with_app(|a| a.save(json!({ key.as_str(): on }))));
         ui.on_setting_text(|key, text| with_app(|a| a.text_setting(&key, &text)));
         ui.on_adapter_chosen(|slot, index| with_app(|a| a.adapter_chosen(slot as usize, index)));
@@ -231,7 +241,7 @@ impl App {
                 app.fill_settings();
                 app.render_apps(&json!({}), false);
                 if app.setting_str("eth_name").is_empty() || app.setting_str("hot_name").is_empty() {
-                    app.ui.set_settings_open(true);
+                    app.g().set_page(SETTINGS);
                 }
                 app.poll();
                 app.poll_timer.start(TimerMode::Repeated, Duration::from_secs(1), || with_app(|a| a.poll()));
@@ -253,8 +263,8 @@ impl App {
     }
 
     fn cant_reach(&self, error: &str) {
-        self.ui.set_state_bold("Can't reach DualLink".into());
-        self.ui.set_state_rest(format!("· {error}").into());
+        self.g().set_unreachable(true);
+        self.g().set_state_text(error.into());
     }
 
     pub fn poll(self: &Rc<Self>) {
@@ -336,7 +346,7 @@ impl App {
     }
 
     pub fn power_clicked(self: &Rc<Self>) {
-        self.ui.set_power_busy(true);
+        self.g().set_power_busy(true);
         self.save_now(json!({}), |app| {
             let turn_on = !app.st.borrow().running;
             app.call("power", vec![json!(turn_on)], |app, res| {
@@ -346,7 +356,7 @@ impl App {
                         if !b(&r, "ok") {
                             app.toast(msg, true);
                             if msg.contains("Settings") {
-                                app.ui.set_settings_open(true);
+                                app.g().set_page(SETTINGS);
                             }
                         } else {
                             app.toast(msg, false);
@@ -356,7 +366,7 @@ impl App {
                 }
                 let asked = app.st.borrow().changes;
                 app.call("status", vec![], move |app, res| {
-                    app.ui.set_power_busy(false);
+                    app.g().set_power_busy(false);
                     if let Ok(status) = res {
                         let current = app.st.borrow().changes == asked;
                         app.render(status, current);
@@ -370,7 +380,7 @@ impl App {
     /// `current` is false when the settings changed while the status was on its way: its app switches
     /// may show the old state, so they're left alone this time.
     pub fn render(self: &Rc<Self>, status: Value, current: bool) {
-        let ui = &self.ui;
+        let ui = self.g();
         let running = b(&status, "running");
         ui.set_power_on(running);
         let (num, unit) = fmt::speed(n(&status, "combined"));
@@ -378,58 +388,62 @@ impl App {
         ui.set_speed_unit(unit.into());
 
         let links = list(&status, "links");
-        let label = |l: &Value| match s(l, "kind") {
-            "hot" => "hotspot".to_string(),
-            "eth" => "Ethernet".to_string(),
-            _ => s(l, "name").to_string(),
-        };
-        let up: Vec<String> = links.iter().filter(|l| b(l, "present")).map(label).collect();
-        let down: Vec<String> = links.iter().filter(|l| !b(l, "present")).map(label).collect();
-        let rest = if !running {
-            "· press the button to combine your connections".to_string()
-        } else if down.is_empty() && links.len() == 2 {
-            "· using Ethernet and hotspot together".to_string()
-        } else if down.is_empty() {
-            format!("· using {} connections together", links.len())
-        } else {
-            let using = if up.is_empty() { "nothing".to_string() } else { up.join(" + ") };
-            format!("· using {using} - waiting for {}", down.join(" and "))
-        };
-        ui.set_state_bold(if running { "On" } else { "Off" }.into());
-        ui.set_state_rest(rest.into());
-
-        let tiles: Vec<Tile> = links
+        ui.set_unreachable(false);
+        ui.set_state_text(self.state_text(&status).into());
+        // lanes are drawn against the fastest moment on the graph, so they grow and shrink with the speed
+        let widest = fmt::nice_max(peak(links));
+        let mut lanes = Lanes::new(links.iter().map(|l| if running { n(l, "speed") / widest } else { 0.0 }).collect());
+        let items: Vec<LinkItem> = links
             .iter()
-            .enumerate()
-            .map(|(i, l)| {
-                let hot = s(l, "kind") == "hot";
-                let waiting = running && !b(l, "present");
-                let mut sub = if s(l, "adapter").is_empty() {
-                    "Not chosen - pick it in Settings".to_string()
-                } else if waiting {
-                    "Not connected · joins automatically".to_string()
+            .map(|l| {
+                let (hot, present) = (s(l, "kind") == "hot", b(l, "present"));
+                let (used, quota) = (n(l, "used"), n(l, "quota"));
+                let limited = hot && running && quota > 0.0;
+                let state = if s(l, "adapter").is_empty() {
+                    5
                 } else if !running {
-                    s(l, "adapter").to_string()
+                    if present { 0 } else { 1 }
+                } else if !present {
+                    3
+                } else if b(l, "over_quota") {
+                    4
                 } else {
-                    fmt::plural(n(l, "connections"), "connection") + if b(l, "over_quota") { " · data limit reached" } else { "" }
+                    2
                 };
-                let (used, quota) = (n(l, "down") + n(l, "up"), n(l, "quota"));
-                let mut bar = -1.0;
-                if hot && running && quota > 0.0 {
-                    bar = (used / quota).min(1.0) as f32;
-                    sub += &format!(" · {} of {}", fmt::size(used), fmt::size(quota));
-                }
-                Tile {
-                    name: if hot { "Phone hotspot" } else { s(l, "name") }.into(),
+                let connections = fmt::plural(n(l, "connections"), "connection");
+                let sub = match state {
+                    5 => "Not chosen yet".to_string(),
+                    0 => if s(l, "name") == s(l, "adapter") { "Connected".to_string() } else { format!("Connected as {}", s(l, "adapter")) },
+                    1 => "Not connected".to_string(),
+                    3 => "Joins when it connects".to_string(),
+                    4 => "Data limit reached".to_string(),
+                    _ => connections,
+                };
+                let data = match state {
+                    5 => "Pick it in Settings".to_string(),
+                    0 => s(l, "ip").to_string(),
+                    1 | 3 => String::new(),
+                    _ if limited => format!("{} of {}", fmt::size(used), fmt::size(quota)),
+                    _ => format!("{} since turned on", fmt::size(used)),
+                };
+                let (num, unit) = if running && present { fmt::speed(n(l, "speed")) } else { (String::new(), "") };
+                let (flow, flow_at) = lanes.next();
+                LinkItem {
+                    name: s(l, "name").into(),
+                    kind: s(l, "kind").into(),
                     sub: sub.into(),
-                    speed: if running { fmt::speed_str(n(l, "speed")) } else { "-".into() }.into(),
-                    color: link_color(i),
-                    dim: waiting,
-                    bar,
+                    data: data.into(),
+                    num: num.into(),
+                    unit: unit.into(),
+                    state,
+                    bar: if limited { (used / quota).min(1.0) as f32 } else { -1.0 },
+                    flow,
+                    flow_at,
                 }
             })
             .collect();
-        sync(&self.tiles, tiles);
+        sync(&self.links, items);
+        ui.set_tick(ui.get_tick().wrapping_add(1));
 
         ui.set_restart_note(running && n(&status, "port") != self.setting_num("port", 1080.0));
         ui.set_version_text(format!("DualLink {}", s(&status, "version")).into());
@@ -447,18 +461,67 @@ impl App {
         }
         self.render_chart();
         self.render_apps(&status, current);
+        self.render_speed(&status["speedtest"]);
         let modal = self.st.borrow().modal.clone();
         match modal.as_str() {
             "qbt" if running && s(&status["qbt"], "state") == "connected" => self.mark_steps_done(3),
-            "speed" => self.render_speed(&status["speedtest"]),
             "update" => self.render_update(&status),
             _ => {}
         }
     }
 
+    /// One or two short sentences under the power button.
+    fn state_text(&self, status: &Value) -> String {
+        let links = list(status, "links");
+        let label = |l: &Value| match s(l, "kind") {
+            "hot" => "the hotspot".to_string(),
+            _ => s(l, "name").to_string(),
+        };
+        let plugged: Vec<&Value> = links.iter().filter(|l| b(l, "present")).collect();
+        let missing: Vec<String> = links.iter().filter(|l| !b(l, "present")).map(label).collect();
+        if !b(status, "running") {
+            return match (plugged.len(), links.len()) {
+                (0, _) => "Connect Ethernet or your phone first.".into(),
+                (p, all) if p == all => "Ready to combine your connections.".into(),
+                _ => format!("Ready. {} joins when it connects.", capital(&missing.join(" and "))),
+            };
+        }
+        let working: Vec<String> = plugged.iter().filter(|l| !b(l, "over_quota")).map(|l| label(l)).collect();
+        match working.len() {
+            0 => "No connection is available right now.".into(),
+            1 => format!("Using only {} right now.", working[0]),
+            _ if !self.any_app_on() => "On. Add an app to start using it.".into(),
+            2 if links.len() == 2 => "Using both connections together.".into(),
+            k => format!("Using {k} connections together."),
+        }
+    }
+
+    fn any_app_on(&self) -> bool {
+        APPS.iter().any(|a| self.setting_bool(setting_key(a.key)))
+    }
+
+    /// "12 s ago: 5.20 MiB/s (Ethernet 1.90 MiB/s, Hotspot 3.30 MiB/s)" for a place along the graph (0..1).
+    fn chart_readout(&self, at: f64) -> String {
+        let st = self.st.borrow();
+        let links = st.last.as_ref().map(|l| list(l, "links")).unwrap_or(&[]);
+        let count = links.iter().map(|l| list(l, "history").len()).max().unwrap_or(0);
+        if count < 2 {
+            return String::new();
+        }
+        let i = (at * (count - 1) as f64).round() as usize;
+        let speeds: Vec<(&str, f64)> = links.iter().map(|l| (s(l, "name"), list(l, "history").get(i).and_then(Value::as_f64).unwrap_or(0.0))).collect();
+        let parts: Vec<String> = speeds.iter().map(|(name, v)| format!("{name} {}", fmt::speed_str(*v))).collect();
+        let total: f64 = speeds.iter().map(|(_, v)| v).sum();
+        let when = match count - 1 - i {
+            0 => "Now".to_string(),
+            ago => format!("{ago} s ago"),
+        };
+        format!("{when}: {} ({})", fmt::speed_str(total), parts.join(", "))
+    }
+
     /// The graph: each connection's speed over the last 90 seconds, stacked.
     fn render_chart(&self) {
-        let (w, h) = (self.ui.get_chart_w() as f64, self.ui.get_chart_h() as f64);
+        let (w, h) = (self.g().get_chart_w() as f64, self.g().get_chart_h() as f64);
         let histories: Vec<Vec<f64>> = self
             .st
             .borrow()
@@ -480,7 +543,7 @@ impl App {
         }
         let top = lower.iter().copied().fold(0.0, f64::max);
         let max = fmt::nice_max(top);
-        self.ui.set_chart_labels(strings([fmt::axis(max), fmt::axis(max / 2.0), "0".to_string()]));
+        self.g().set_chart_labels(strings([fmt::axis(max), fmt::axis(max / 2.0), "0".to_string()]));
         if top <= 0.0 {
             sync(&self.chart, Vec::new());
             return;
@@ -490,6 +553,7 @@ impl App {
         let series = stacks
             .iter()
             .enumerate()
+            .filter(|(si, _)| histories[*si].iter().any(|v| *v > 0.0)) // nothing moved over it: no line on top of the others
             .map(|(si, (lower, upper))| {
                 let mut line = String::with_capacity(count * 14);
                 for (i, v) in upper.iter().enumerate() {
@@ -500,7 +564,7 @@ impl App {
                     area += &format!("L {:.1} {:.1} ", x(i), y(*v));
                 }
                 area += "Z";
-                Series { line: line.into(), area: area.into(), color: link_color(si) }
+                Series { line: line.into(), area: area.into(), slot: si as i32 }
             })
             .collect();
         sync(&self.chart, series);
@@ -529,7 +593,6 @@ impl App {
 
     fn render_apps(self: &Rc<Self>, status: &Value, current: bool) {
         let running = b(status, "running");
-        let qbt_state = s(&status["qbt"], "state");
         let pending = self.save_pending();
         let mut rows = Vec::new();
         for a in &APPS {
@@ -547,46 +610,8 @@ impl App {
                 self.st.borrow_mut().settings.insert(key.to_string(), json!(on)); // changed somewhere else
             }
             let on = self.setting_bool(key);
-            let programs: Vec<&str> = list(live, "programs").iter().filter_map(Value::as_str).take(3).collect();
-            let who = if a.key == "other" && !programs.is_empty() { format!("{} · ", programs.join(", ")) } else { String::new() };
-            let seen = n(&status["seen_apps"], a.key);
-            let (mut text, mut tone, mut fix) = ("Off".to_string(), 0, false);
-            if a.key == "qbt" && on {
-                if !running {
-                    text = "Ready - set up automatically when DualLink is on".into();
-                } else if qbt_state == "connected" {
-                    text = if conns > 0.0 { format!("✓ Connected · {} now", fmt::plural(conns, "connection")) } else { "✓ Connected · no transfers right now".into() };
-                    tone = 1;
-                } else if qbt_state == "auth" {
-                    (text, tone, fix) = ("Login needed".into(), 2, true);
-                } else {
-                    (text, tone, fix) = ("Can't reach qBittorrent - needs setup".into(), 2, true);
-                }
-            } else if on {
-                if !s(status, "standby_error").is_empty() {
-                    (text, tone) = ("Proxy port is in use - change it in Settings".into(), 3);
-                } else if conns > 0.0 {
-                    text = if running {
-                        format!("✓ {who}{} now", fmt::plural(conns, "connection"))
-                    } else {
-                        format!("✓ {who}{}assing straight through while DualLink is off", if who.is_empty() { "Working - p" } else { "p" })
-                    };
-                    tone = 1;
-                } else if seen > 0.0 {
-                    (text, tone) = (format!("✓ Set up · idle (last used {})", fmt::ago(seen)), 4);
-                } else {
-                    let name = if a.key == "other" { "the app" } else { a.name };
-                    text = format!("Not seen yet - start a download in {name} to check the setup");
-                }
-            } else if conns > 0.0 && a.key != "qbt" {
-                text = if added {
-                    format!("{who}Using DualLink - switch on so it keeps working while DualLink is off")
-                } else {
-                    format!("{who}Using DualLink, but not in your apps - switch on to add it")
-                };
-                tone = 2;
-            }
-            rows.push(AppItem {
+            let (text, tone, fix) = if a.key == "qbt" { qbt_status(status, on, conns) } else { app_status(a, status, on, conns, live) };
+            rows.push((conns, AppItem {
                 key: a.key.into(),
                 name: a.name.into(),
                 badge: a.badge.into(),
@@ -595,9 +620,23 @@ impl App {
                 tone,
                 on,
                 fix,
-                removable: added,
-            });
+                live: running && conns > 0.0,
+                flow: 0.0,
+                flow_at: 0.0,
+            }));
         }
+        // what comes together from the connections is shared out by how many connections each app has open
+        let links = list(status, "links");
+        let through = if running { n(status, "combined") / fmt::nice_max(peak(links)) } else { 0.0 };
+        let total: f64 = rows.iter().map(|(c, _)| c).sum();
+        let mut lanes = Lanes::new(rows.iter().map(|(c, _)| if total > 0.0 { through * c / total } else { 0.0 }).collect());
+        let rows = rows
+            .into_iter()
+            .map(|(_, mut row)| {
+                (row.flow, row.flow_at) = lanes.next();
+                row
+            })
+            .collect();
         sync(&self.apps, rows);
     }
 
@@ -607,7 +646,9 @@ impl App {
             patch["added_apps"] = self.app_list_with(key, true); // switching on adds it to the list
         }
         self.save(patch);
-        if on {
+        // the steps, unless it has worked before: then the user is only un-pausing it
+        let known = self.st.borrow().last.as_ref().is_some_and(|l| n(&l["seen_apps"], key) > 0.0);
+        if on && !known {
             self.open_guide(key);
         }
     }
@@ -632,7 +673,7 @@ impl App {
     }
 
     fn fill_adapters(&self) {
-        let ui = &self.ui;
+        let ui = self.g();
         let labels: Vec<String> = self
             .st
             .borrow()
@@ -652,7 +693,7 @@ impl App {
         let hint = if extra.len() >= 2 {
             "That's the maximum of two extra connections.".to_string()
         } else if !free.is_empty() {
-            format!("Available now: {}.", free.join(", "))
+            format!("Also connected: {}.", free.join(", "))
         } else if !extra.is_empty() {
             "You can add one more - connect it first, for example Wi-Fi or a second phone.".to_string()
         } else {
@@ -662,7 +703,7 @@ impl App {
     }
 
     fn fill_settings(&self) {
-        let ui = &self.ui;
+        let ui = self.g();
         ui.set_s_auto(self.setting_bool("auto"));
         ui.set_s_recycle(self.setting_bool("recycle"));
         ui.set_s_on_hotspot(self.setting_bool("auto_on_hotspot"));
@@ -681,6 +722,13 @@ impl App {
     fn text_setting(self: &Rc<Self>, key: &str, text: &str) {
         let text = text.trim();
         let number = text.replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite());
+        if matches!(key, "share_eth" | "share_hot" | "quota_mb" | "port") && number.is_none() {
+            self.fill_settings(); // not a number: keep what it was (an emptied data limit must not become "no limit")
+            if !text.is_empty() {
+                self.toast("Please type a number", true);
+            }
+            return;
+        }
         let value = match key {
             "share_eth" | "share_hot" => json!(number.unwrap_or(1.0).clamp(0.1, 1000.0)),
             "quota_mb" => json!(number.unwrap_or(0.0).clamp(0.0, 10_000_000.0)),
@@ -742,14 +790,13 @@ impl App {
     }
 
     pub fn check_updates(self: &Rc<Self>) {
-        self.ui.set_checking_updates(true);
+        self.g().set_checking_updates(true);
         self.call("check_updates", vec![], |app, res| {
-            app.ui.set_checking_updates(false);
+            app.g().set_checking_updates(false);
             match res {
                 Err(e) => app.toast(&e, true),
                 Ok(r) if !b(&r, "ok") => app.toast(s(&r, "message"), true),
                 Ok(r) if r["update"].is_object() => {
-                    app.ui.set_settings_open(false);
                     app.st.borrow_mut().last.get_or_insert_with(|| json!({}))["update"] = r["update"].clone();
                     app.open_update();
                 }
@@ -761,18 +808,19 @@ impl App {
     // ---- dialogs ---------------------------------------------------------------------------- //
     fn open_dialog(&self, kind: &str, layout: &str, title: &str, primary: &str, secondary: &str, close: &str) {
         self.st.borrow_mut().modal = kind.to_string();
-        let ui = &self.ui;
+        let ui = self.g();
         ui.set_dialog_title(title.into());
         ui.set_dialog_primary(primary.into());
         ui.set_dialog_primary_enabled(true);
         ui.set_dialog_secondary(secondary.into());
         ui.set_dialog_close(close.into());
+        ui.set_dialog_removable(layout == "guide" && self.added(&self.st.borrow().modal_app));
         ui.set_dialog(layout.into());
     }
 
     pub fn close_dialog(&self) {
         self.st.borrow_mut().modal.clear();
-        self.ui.set_dialog("".into());
+        self.g().set_dialog("".into());
     }
 
     pub fn dialog_primary(self: &Rc<Self>) {
@@ -787,23 +835,17 @@ impl App {
                 self.toast(&if key == "other" { "Other app removed".to_string() } else { format!("{} removed", app_info(&key).name) }, false);
             }
             "update" => {
-                self.ui.set_dialog_primary_enabled(false);
+                self.g().set_dialog_primary_enabled(false);
                 self.call("start_update", vec![], |app, res| {
                     let error = match res {
                         Ok(r) if b(&r, "ok") => return,
                         Ok(r) => s(&r, "message").to_string(),
                         Err(e) => e,
                     };
-                    app.ui.set_dialog_primary_enabled(true);
+                    app.g().set_dialog_primary_enabled(true);
                     app.show_progress(0.0, &error, true);
                 });
             }
-            "speed" => self.call("start_speed_test", vec![], |app, res| match res {
-                Ok(r) if b(&r, "ok") => app.render_speed(&json!({"running": true, "phase": ""})),
-                Ok(r) => app.toast(s(&r, "message"), true),
-                Err(e) => app.toast(&e, true),
-            }),
-            "check" => self.run_check(),
             _ => {}
         }
     }
@@ -828,8 +870,8 @@ impl App {
             })
             .collect();
         self.steps.set_vec(steps);
-        self.ui.set_guide_tip(guide.tip.into());
-        self.ui.set_guide_foot(guide.foot.into());
+        self.g().set_guide_tip(guide.tip.into());
+        self.g().set_guide_foot(guide.foot.into());
     }
 
     fn mark_steps_done(&self, count: usize) {
@@ -842,7 +884,7 @@ impl App {
     }
 
     pub fn open_guide(self: &Rc<Self>, key: &str) {
-        let ui = &self.ui;
+        let ui = self.g();
         ui.set_guide_qbt(key == "qbt");
         self.st.borrow_mut().modal_app = key.to_string();
         if key == "qbt" {
@@ -882,13 +924,13 @@ impl App {
     }
 
     fn test_qbt(self: &Rc<Self>) {
-        let ui = &self.ui;
+        let ui = self.g();
         ui.set_test_busy(true);
         ui.set_test_result("Checking…".into());
         ui.set_test_tone(0);
         self.save_now(json!({}), |app| {
             app.call("test_qbt", vec![], |app, res| {
-                let ui = &app.ui;
+                let ui = app.g();
                 ui.set_test_busy(false);
                 if app.st.borrow().modal != "qbt" {
                     return;
@@ -916,7 +958,7 @@ impl App {
             .iter()
             .map(|a| MoreApp { key: a.key.into(), name: a.name.into(), badge: a.badge.into(), color: rgb(a.color), desc: a.desc.into(), added: self.added(a.key) })
             .collect();
-        self.ui.set_more_apps(ModelRc::new(VecModel::from(apps)));
+        self.g().set_more_apps(ModelRc::new(VecModel::from(apps)));
         self.open_dialog("more", "more", "Apps that can use DualLink", "", "", "Done");
     }
 
@@ -941,10 +983,10 @@ impl App {
         } else {
             format!("If you set up {name} to use DualLink, set its proxy back to none in {name} too - otherwise its downloads stop working while DualLink is off.")
         };
-        let ui = &self.ui;
+        let ui = self.g();
         ui.set_body_text(text.into());
         ui.set_notes_text("".into());
-        ui.set_body_tip("You can add it again any time with + Add an app.".into());
+        ui.set_body_tip("You can add it again at any time.".into());
         ui.set_progress_shown(false);
         self.st.borrow_mut().modal_app = key.to_string();
         let title = if other { "Remove the other app?".to_string() } else { format!("Remove {}?", app_info(key).name) };
@@ -954,7 +996,7 @@ impl App {
     // ---- update ----------------------------------------------------------------------------- //
     pub fn open_update(self: &Rc<Self>) {
         let Some(last) = self.st.borrow().last.clone().filter(|l| l["update"].is_object()) else { return };
-        let ui = &self.ui;
+        let ui = self.g();
         ui.set_body_text(format!("Version {} is available - you have {}.", s(&last["update"], "version"), s(&last, "version")).into());
         // can be empty: GitHub's notes are often only a changelog link
         ui.set_notes_text(fmt::clean_notes(s(&last["update"], "notes")).into());
@@ -965,7 +1007,7 @@ impl App {
     }
 
     fn show_progress(&self, fraction: f64, text: &str, bad: bool) {
-        let ui = &self.ui;
+        let ui = self.g();
         ui.set_progress_shown(true);
         ui.set_progress(fraction as f32);
         ui.set_progress_text(text.into());
@@ -977,17 +1019,17 @@ impl App {
         let (done, total) = (n(st, "done"), n(st, "total"));
         match s(st, "phase") {
             "downloading" => {
-                self.ui.set_dialog_primary_enabled(false);
+                self.g().set_dialog_primary_enabled(false);
                 let text = if total > 0.0 { format!("Downloading… {} of {}", fmt::size(done), fmt::size(total)) } else { format!("Downloading… {}", fmt::size(done)) };
                 self.show_progress(if total > 0.0 { done / total } else { 0.0 }, &text, false);
             }
             "installing" => {
-                self.ui.set_dialog_primary_enabled(false);
+                self.g().set_dialog_primary_enabled(false);
                 self.show_progress(1.0, "Installing - DualLink will close and start again in a moment.", false);
             }
             "error" => {
-                self.ui.set_dialog_primary_enabled(true);
-                self.ui.set_dialog_primary("Try again".into());
+                self.g().set_dialog_primary_enabled(true);
+                self.g().set_dialog_primary("Try again".into());
                 self.show_progress(0.0, s(st, "message"), true);
             }
             _ => {}
@@ -995,19 +1037,26 @@ impl App {
     }
 
     // ---- speed test ------------------------------------------------------------------------- //
-    pub fn open_speed_test(self: &Rc<Self>) {
-        self.open_dialog("speed", "speed", "Speed test", "Start test", "", "Close");
-        let state = self.st.borrow().last.as_ref().map(|l| l["speedtest"].clone()).unwrap_or(Value::Null);
-        self.render_speed(&state);
+    pub fn start_speed_test(self: &Rc<Self>) {
+        self.g().set_speed_running(true);
+        self.g().set_speed_status("Starting…".into());
+        self.call("start_speed_test", vec![], |app, res| {
+            let error = match res {
+                Ok(r) if b(&r, "ok") => return, // the once-a-second status shows how it goes
+                Ok(r) => s(&r, "message").to_string(),
+                Err(e) => e,
+            };
+            app.g().set_speed_running(false);
+            app.toast(&error, true);
+        });
     }
 
     fn render_speed(&self, state: &Value) {
-        let ui = &self.ui;
+        let ui = self.g();
         let running = b(state, "running");
         ui.set_speed_running(running);
-        ui.set_dialog_primary_enabled(!running);
         if running {
-            ui.set_speed_status(format!("Testing {}… about 5 seconds per connection.", s(state, "phase")).into());
+            ui.set_speed_status(format!("Testing {}. About 5 seconds per connection.", s(state, "phase")).into());
             return;
         }
         let result = &state["result"];
@@ -1021,7 +1070,7 @@ impl App {
                 SpeedRow {
                     label: s(r, "label").into(),
                     fraction: (bps / max) as f32,
-                    color: link_color(i),
+                    slot: i as i32,
                     big: format!("{} Mbps", fmt::mbps(bps)).into(),
                     small: fmt::speed_str(bps).into(),
                     error: s(r, "error").into(),
@@ -1035,62 +1084,31 @@ impl App {
             return;
         }
         let total: f64 = links.iter().map(|r| n(r, "bps")).sum();
-        ui.set_speed_together(format!("Together: up to {} Mbps ({})", fmt::mbps(total), fmt::speed_str(total)).into());
-        ui.set_speed_foot(format!("Tested {}", fmt::ago(n(result, "ts"))).into());
-        ui.set_dialog_primary("Test again".into());
+        ui.set_speed_together(format!("Up to {} Mbps together ({})", fmt::mbps(total), fmt::speed_str(total)).into());
+        ui.set_speed_foot(format!("Tested {}.", fmt::ago(n(result, "ts"))).into());
     }
 
     // ---- traffic check ---------------------------------------------------------------------- //
-    pub fn open_traffic_check(self: &Rc<Self>) {
-        self.open_dialog("check", "check", "Traffic check", "Check again", "", "Close");
-        self.run_check();
-    }
-
-    fn run_check(self: &Rc<Self>) {
-        let ui = &self.ui;
-        ui.set_check_busy(true);
-        ui.set_dialog_primary_enabled(false);
+    pub fn run_check(self: &Rc<Self>) {
+        self.g().set_check_busy(true);
         self.call("traffic_check", vec![], |app, res| {
-            if app.st.borrow().modal != "check" {
-                return;
-            }
-            let ui = &app.ui;
+            let ui = app.g();
             ui.set_check_busy(false);
-            ui.set_dialog_primary_enabled(true);
             let r = res.unwrap_or_else(|e| json!({"ok": false, "message": e}));
             if !b(&r, "ok") {
-                ui.set_check_notes(ModelRc::new(VecModel::from(vec![Note { kind: "info".into(), text: s(&r, "message").into() }])));
+                ui.set_check_notes(ModelRc::new(VecModel::from(vec![Note { kind: "warn".into(), text: s(&r, "message").into() }])));
                 ui.set_check_done(false);
                 return;
             }
             let notes: Vec<Note> = list(&r, "notes").iter().map(|x| Note { kind: s(x, "kind").into(), text: s(x, "text").into() }).collect();
             ui.set_check_notes(ModelRc::new(VecModel::from(notes)));
-            ui.set_check_through(strings(list(&r, "through").iter().map(|a| format!("{} · {}", s(a, "name"), fmt::plural(n(a, "connections"), "connection")))));
-            let rows: Vec<CheckRow> = list(&r, "links")
-                .iter()
-                .map(|l| {
-                    let windows = l["windows"].as_f64();
-                    let other = l["other"].as_f64();
-                    let bad = other.is_some_and(|o| o > (256.0 * 1024.0f64).max(0.15 * windows.unwrap_or(0.0)));
-                    let mut detail = format!("{}, {}", fmt::plural(n(l, "connections"), "connection"), fmt::plural(n(l, "failures"), "failed attempt"));
-                    let apps = list(l, "direct_apps");
-                    if bad && !apps.is_empty() {
-                        let names: Vec<String> = apps.iter().take(6).map(|a| format!("{} ({})", s(a, "name"), n(a, "connections"))).collect();
-                        detail += &format!(". Connecting directly: {}", names.join(", "));
-                    }
-                    let show = |v: Option<f64>| v.map(fmt::speed_str).unwrap_or_else(|| "-".into());
-                    CheckRow {
-                        label: s(l, "label").into(),
-                        detail: detail.into(),
-                        windows: show(windows).into(),
-                        through: fmt::speed_str(n(l, "duallink")).into(),
-                        around: show(other).into(),
-                        bad,
-                    }
-                })
-                .collect();
+            ui.set_check_through(strings(list(&r, "through").iter().map(|a| format!("{}, {}", s(a, "name"), fmt::plural(n(a, "connections"), "connection")))));
+            let links = list(&r, "links");
+            // every bar on the same scale, so they can be compared
+            let widest = links.iter().map(|l| n(l, "duallink") + n(l, "other")).fold(1.0, f64::max);
+            let rows: Vec<CheckRow> = links.iter().enumerate().map(|(i, l)| check_row(i, l, widest)).collect();
             ui.set_check_rows(ModelRc::new(VecModel::from(rows)));
-            ui.set_check_foot(format!("Measured over {} s with Windows' own counters.", n(&r, "seconds")).into());
+            ui.set_check_foot(format!("Measured over {} seconds with Windows' own counters.", n(&r, "seconds")).into());
             ui.set_check_done(true);
         });
     }
@@ -1100,11 +1118,11 @@ impl App {
         if message.is_empty() {
             return;
         }
-        let ui = &self.ui;
+        let ui = self.g();
         ui.set_toast_text(message.into());
         ui.set_toast_error(error);
         ui.set_toast_shown(true);
-        self.toast_timer.start(TimerMode::SingleShot, Duration::from_secs(if error { 6 } else { 3 }), || with_app(|a| a.ui.set_toast_shown(false)));
+        self.toast_timer.start(TimerMode::SingleShot, Duration::from_secs(if error { 6 } else { 3 }), || with_app(|a| a.g().set_toast_shown(false)));
     }
 
     /// The window is closing: stop asking the engine for things.
@@ -1117,5 +1135,158 @@ impl App {
     /// Changes that were typed but not sent yet.
     pub fn take_pending(&self) -> Map<String, Value> {
         std::mem::take(&mut self.st.borrow_mut().pending)
+    }
+}
+
+fn capital(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// The fastest moment in the last 90 seconds, all connections together.
+fn peak(links: &[Value]) -> f64 {
+    let histories: Vec<&[Value]> = links.iter().map(|l| list(l, "history")).collect();
+    let count = histories.iter().map(|h| h.len()).max().unwrap_or(0);
+    let at = |i: usize| histories.iter().map(|h| h.get(i).and_then(Value::as_f64).unwrap_or(0.0)).sum::<f64>();
+    let now: f64 = links.iter().map(|l| n(l, "speed")).sum();
+    (0..count).map(at).fold(now, f64::max)
+}
+
+/// Lanes lying side by side at the merge point: gives each one's thickness and where its middle is
+/// (0 = the centre of them all).
+struct Lanes {
+    sizes: std::vec::IntoIter<f64>,
+    from: f64,
+}
+
+impl Lanes {
+    fn new(sizes: Vec<f64>) -> Lanes {
+        let total: f64 = sizes.iter().sum();
+        Lanes { sizes: sizes.into_iter(), from: -total / 2.0 }
+    }
+
+    fn next(&mut self) -> (f32, f32) {
+        let size = self.sizes.next().unwrap_or(0.0);
+        let middle = self.from + size / 2.0;
+        self.from += size;
+        (size as f32, middle as f32)
+    }
+}
+
+/// What the Apps list says about qBittorrent: (text, tone, needs setting up).
+fn qbt_status(status: &Value, on: bool, conns: f64) -> (String, i32, bool) {
+    let qbt = &status["qbt"];
+    if b(qbt, "restore_pending") {
+        return ("Gets its own settings back when it runs".into(), 0, false);
+    }
+    if !on {
+        return ("Off".into(), 0, false);
+    }
+    if !b(status, "running") {
+        return ("Ready".into(), 0, false);
+    }
+    match s(qbt, "state") {
+        "connected" if conns > 0.0 => (fmt::plural(conns, "connection"), 1, false),
+        "connected" => ("Connected, nothing downloading".into(), 1, false),
+        "auth" => ("Needs its Web UI password".into(), 2, true),
+        // it has worked before, so it just isn't open; DualLink keeps looking for it
+        "unreachable" if n(&status["seen_apps"], "qbt") > 0.0 => ("Waiting for qBittorrent to start".into(), 0, false),
+        "" | "off" | "disabled" => ("Connecting…".into(), 0, false),
+        _ => ("Not set up yet".into(), 2, true),
+    }
+}
+
+/// The same for an app that is set up by hand.
+fn app_status(a: &guides::AppInfo, status: &Value, on: bool, conns: f64, live: &Value) -> (String, i32, bool) {
+    let running = b(status, "running");
+    let programs: Vec<&str> = list(live, "programs").iter().filter_map(Value::as_str).take(3).collect();
+    let who = if a.key == "other" && !programs.is_empty() { format!("{}, ", programs.join(", ")) } else { String::new() };
+    let count = fmt::plural(conns, "connection");
+    let seen = n(&status["seen_apps"], a.key);
+    if !on {
+        return if conns > 0.0 { (format!("{who}{count}. Switch on to keep it"), 2, false) } else { ("Off".into(), 0, false) };
+    }
+    if !s(status, "standby_error").is_empty() {
+        return ("Proxy port is in use, see Settings".into(), 3, false);
+    }
+    if conns > 0.0 {
+        return if running { (format!("{who}{count}"), 1, false) } else { (format!("{who}{count}, passing through"), 0, false) };
+    }
+    if seen > 0.0 {
+        return (format!("Set up, last used {}", fmt::ago(seen)), 0, false);
+    }
+    ("Not seen yet, start a download".into(), 0, false)
+}
+
+fn check_row(i: usize, l: &Value, widest: f64) -> CheckRow {
+    let (windows, other, through) = (l["windows"].as_f64(), l["other"].as_f64(), n(l, "duallink"));
+    let bad = other.is_some_and(|o| o > (256.0 * 1024.0f64).max(0.15 * windows.unwrap_or(0.0)));
+    let (opened, failed) = (n(l, "opened"), n(l, "failures"));
+    let tried = opened + failed;
+    let attempts = if tried > 0.0 {
+        format!("{} open, {:.0}% of {tried} attempts worked", n(l, "connections"), 100.0 * opened / tried)
+    } else {
+        "No connections yet".to_string()
+    };
+    let apps = list(l, "direct_apps");
+    let who = if bad && !apps.is_empty() {
+        let names: Vec<String> = apps.iter().take(6).map(|a| format!("{} ({})", s(a, "name"), n(a, "connections"))).collect();
+        format!("Connecting around DualLink: {}", names.join(", "))
+    } else {
+        String::new()
+    };
+    CheckRow {
+        label: s(l, "label").into(),
+        slot: i as i32,
+        through: format!("{} through DualLink", fmt::speed_str(through)).into(),
+        around: other.map(|o| format!("{} around it", fmt::speed_str(o))).unwrap_or_else(|| "Windows has no numbers for it".into()).into(),
+        through_part: (through / widest) as f32,
+        around_part: (other.unwrap_or(0.0) / widest) as f32,
+        attempts: attempts.into(),
+        who: who.into(),
+        bad,
+        measured: windows.is_some(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lanes_lie_side_by_side_around_the_middle() {
+        let mut lanes = Lanes::new(vec![0.2, 0.6]);
+        let (a, b) = (lanes.next(), lanes.next());
+        assert!((a.0 - 0.2).abs() < 1e-6 && (a.1 + 0.3).abs() < 1e-6, "{a:?}");
+        assert!((b.0 - 0.6).abs() < 1e-6 && (b.1 - 0.1).abs() < 1e-6, "{b:?}");
+        assert_eq!(Lanes::new(vec![0.0]).next(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn the_peak_is_of_all_connections_together() {
+        let links = [json!({"speed": 1.0, "history": [1.0, 5.0, 0.0]}), json!({"speed": 2.0, "history": [9.0, 2.0, 1.0]})];
+        assert_eq!(peak(&links), 10.0);
+        assert_eq!(peak(&[]), 0.0);
+    }
+
+    #[test]
+    fn qbittorrent_is_only_a_problem_when_it_is_one() {
+        let status = |state: &str, seen: f64| json!({"running": true, "qbt": {"state": state}, "seen_apps": {"qbt": seen}});
+        assert_eq!(qbt_status(&status("connected", 1.0), true, 9.0), ("9 connections".into(), 1, false));
+        assert!(!qbt_status(&status("unreachable", 1.0), true, 0.0).2, "worked before: it just isn't open");
+        assert!(qbt_status(&status("unreachable", 0.0), true, 0.0).2, "never worked: needs setting up");
+        assert!(qbt_status(&status("auth", 1.0), true, 0.0).2);
+        let off = json!({"running": false, "qbt": {"state": "off", "restore_pending": true}});
+        assert!(qbt_status(&off, true, 0.0).0.contains("own settings back"));
+    }
+
+    #[test]
+    fn the_traffic_check_shows_how_many_attempts_worked() {
+        let l = json!({"label": "Hotspot", "windows": 1e6, "other": 5e5, "duallink": 5e5, "connections": 9, "opened": 12, "failures": 36,
+                       "direct_apps": [{"name": "msedge.exe", "connections": 4}]});
+        let row = check_row(1, &l, 2e6);
+        assert_eq!(row.attempts, "9 open, 25% of 48 attempts worked");
+        assert!(row.bad && row.who.contains("msedge.exe (4)"));
+        assert_eq!((row.through_part, row.around_part), (0.25, 0.25));
     }
 }
